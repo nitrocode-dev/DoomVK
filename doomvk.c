@@ -1,0 +1,1358 @@
+// Thin shim in front of CrossOver's MoltenVK so DOOM Eternal (idTech 7) boots.
+// Fixes from https://github.com/KhronosGroup/MoltenVK/issues/2818 :
+//  1. report VERTEX in subgroupSupportedStages (game refuses to start otherwise)
+//  2. drop requested core features MoltenVK lacks (geometryShader, wideLines,
+//     shaderCullDistance...) instead of failing vkCreateDevice
+// Everything else is re-exported untouched from the real libMoltenVK.
+#include <vulkan/vulkan.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <signal.h>
+#include <execinfo.h>
+
+#ifndef REAL_MVK  // set by build.sh
+#define REAL_MVK "@rpath/libMoltenVK.dylib"
+#endif
+
+static PFN_vkGetInstanceProcAddr real_gipa;
+static PFN_vkGetPhysicalDeviceProperties2 real_props2, real_props2khr;
+static PFN_vkGetPhysicalDeviceFeatures real_features;
+static PFN_vkCreateDevice real_create_device;
+
+static void fix_stages(VkPhysicalDeviceProperties2 *p) {
+    for (VkBaseOutStructure *s = (VkBaseOutStructure *)p->pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES)
+            ((VkPhysicalDeviceSubgroupProperties *)s)->supportedStages |= VK_SHADER_STAGE_VERTEX_BIT;
+        else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES)
+            ((VkPhysicalDeviceVulkan11Properties *)s)->subgroupSupportedStages |= VK_SHADER_STAGE_VERTEX_BIT;
+    }
+}
+
+static int spoof_on(void) { const char *v = getenv("DOOMVK_SPOOF_AMD"); return v && atoi(v); }
+// Games that nag about an unsupported (Apple, integrated) GPU: look like a discrete AMD RX 6700 XT.
+static void spoof_vendor(VkPhysicalDeviceProperties *p) {
+    if (!spoof_on()) return;
+    p->vendorID = 0x1002, p->deviceID = 0x73df, p->deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    p->driverVersion = VK_MAKE_VERSION(2, 0, 300);
+    snprintf(p->deviceName, sizeof p->deviceName, "AMD Radeon RX 6700 XT");
+}
+static void spoof_driver(VkPhysicalDeviceProperties2 *p) {
+    if (!spoof_on()) return;
+    for (VkBaseOutStructure *s = p->pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES) {
+            VkPhysicalDeviceDriverProperties *d = (void *)s;
+            d->driverID = VK_DRIVER_ID_AMD_PROPRIETARY;
+            snprintf(d->driverName, sizeof d->driverName, "AMD proprietary driver");
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) {
+            VkPhysicalDeviceVulkan12Properties *d = (void *)s;
+            d->driverID = VK_DRIVER_ID_AMD_PROPRIETARY;
+            snprintf(d->driverName, sizeof d->driverName, "AMD proprietary driver");
+        }
+    }
+}
+static PFN_vkGetPhysicalDeviceProperties real_props;
+static void VKAPI_CALL hook_props(VkPhysicalDevice pd, VkPhysicalDeviceProperties *p) {
+    real_props(pd, p);
+    spoof_vendor(p);
+}
+
+static void VKAPI_CALL hook_props2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p) {
+    real_props2(pd, p);
+    fix_stages(p);
+    spoof_vendor(&p->properties);
+    spoof_driver(p);
+}
+
+static void VKAPI_CALL hook_props2khr(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p) {
+    real_props2khr(pd, p);
+    fix_stages(p);
+    spoof_vendor(&p->properties);
+    spoof_driver(p);
+}
+
+// VkPhysicalDeviceFeatures is a flat array of VkBool32.
+static void mask_features(VkPhysicalDeviceFeatures *req, const VkPhysicalDeviceFeatures *sup) {
+    VkBool32 *r = (VkBool32 *)req;
+    const VkBool32 *s = (const VkBool32 *)sup;
+    for (size_t i = 0; i < sizeof *req / sizeof(VkBool32); i++)
+        if (r[i] && !s[i]) {
+            fprintf(stderr, "doomvk: dropping unsupported feature #%zu\n", i);
+            r[i] = VK_FALSE;
+        }
+}
+
+static VkPhysicalDevice probe_pd;
+static VkResult VKAPI_CALL hook_create_device(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci,
+                                              const VkAllocationCallbacks *a, VkDevice *dev) {
+    probe_pd = pd;
+    VkPhysicalDeviceFeatures sup, req;
+    real_features(pd, &sup);
+    VkDeviceCreateInfo copy = *ci;
+    if (ci->pEnabledFeatures) {
+        req = *ci->pEnabledFeatures;
+        mask_features(&req, &sup);
+        copy.pEnabledFeatures = &req;
+    }
+    // shortcut: edits the Features2 chain in place; winevulkan hands us its own host-side copy, so the game's memory is untouched.
+    for (VkBaseOutStructure *s = (VkBaseOutStructure *)ci->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+            mask_features(&((VkPhysicalDeviceFeatures2 *)s)->features, &sup);
+    return real_create_device(pd, &copy, a, dev);
+}
+
+
+// MoltenVK 1.2.10's preallocated pools run dry under idTech's per-frame allocator even
+// when the game's own counts fit (MVK_CONFIG_PREALLOCATE_DESCRIPTORS=0 avoids that but
+// runs at ~2 FPS). So: oversize every pool, and when a reset-only pool (no FREE bit, so
+// the game never frees single sets) still runs dry, serve the allocation from hidden
+// overflow pools that get reset/destroyed together with it.
+#define MAX_POOLS 256
+#define MAX_EXTRA 32
+typedef struct {
+    VkDescriptorPool pool;              // game-visible pool; NULL = free slot
+    VkDescriptorPoolCreateInfo ci;      // scaled create info for overflow pools
+    VkDescriptorPoolSize sizes[16];
+    VkDescriptorPool extra[MAX_EXTRA];
+    uint32_t n_extra;
+    int full;                           // original failed since last reset: skip it (failing is slow)
+} PoolInfo;
+// Slots are claimed/released under the lock; per-slot fields need no lock because Vulkan
+// already requires the app to externally sync alloc/reset/destroy on the same pool.
+static PoolInfo pools[MAX_POOLS];
+static pthread_mutex_t pools_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static PFN_vkCreateDescriptorPool real_create_pool;
+static PFN_vkAllocateDescriptorSets real_alloc_sets;
+static PFN_vkResetDescriptorPool real_reset_pool;
+static PFN_vkDestroyDescriptorPool real_destroy_pool;
+
+static uint32_t pool_scale(void) {  // DOOMVK_POOL_SCALE env, default 4
+    const char *e = getenv("DOOMVK_POOL_SCALE");
+    int v = e ? atoi(e) : 0;
+    return v > 0 ? (uint32_t)v : 4;
+}
+static PFN_vkGetDeviceProcAddr real_gdpa;
+static int load_real(void);
+
+static PoolInfo *find_pool(VkDescriptorPool p) {
+    if (!p) return NULL;
+    for (int i = 0; i < MAX_POOLS; i++)
+        if (__atomic_load_n(&pools[i].pool, __ATOMIC_ACQUIRE) == p) return &pools[i];
+    return NULL;
+}
+
+static void track_pool(VkDescriptorPool p, const VkDescriptorPoolCreateInfo *scaled) {
+    if ((scaled->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT) || scaled->pNext ||
+        scaled->poolSizeCount > 16)
+        return;  // only plain reset-only pools get overflow support
+    pthread_mutex_lock(&pools_lock);
+    for (int i = 0; i < MAX_POOLS; i++)
+        if (!pools[i].pool) {
+            PoolInfo *pi = &pools[i];
+            pi->ci = *scaled;
+            memcpy(pi->sizes, scaled->pPoolSizes, scaled->poolSizeCount * sizeof *pi->sizes);
+            pi->ci.pPoolSizes = pi->sizes;
+            pi->n_extra = 0;
+            pi->full = 0;
+            __atomic_store_n(&pi->pool, p, __ATOMIC_RELEASE);
+            break;
+        }
+    pthread_mutex_unlock(&pools_lock);
+}
+
+static VkResult VKAPI_CALL hook_create_pool(VkDevice d, const VkDescriptorPoolCreateInfo *ci,
+                                            const VkAllocationCallbacks *a, VkDescriptorPool *pool) {
+    VkDescriptorPoolSize sizes[64];
+    if (ci->poolSizeCount > 64) return real_create_pool(d, ci, a, pool);
+    uint32_t k = pool_scale();
+    VkDescriptorPoolCreateInfo copy = *ci;
+    for (uint32_t i = 0; i < ci->poolSizeCount; i++) {
+        sizes[i] = ci->pPoolSizes[i];
+        sizes[i].descriptorCount *= k;
+    }
+    copy.pPoolSizes = sizes;
+    copy.maxSets *= k;
+    VkResult r = real_create_pool(d, &copy, a, pool);
+    if (r == VK_SUCCESS) track_pool(*pool, &copy);
+    return r;
+}
+
+static VkResult VKAPI_CALL hook_alloc_sets(VkDevice d, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *sets) {
+    PoolInfo *pi = find_pool(ai->descriptorPool);
+    VkResult r = VK_ERROR_OUT_OF_POOL_MEMORY;
+    if (!pi || !pi->full) {
+        r = real_alloc_sets(d, ai, sets);
+        if (r == VK_SUCCESS || !pi || (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL))
+            return r;
+        pi->full = 1;
+    }
+    VkDescriptorSetAllocateInfo ai2 = *ai;
+    for (uint32_t i = 0; i < pi->n_extra; i++) {
+        ai2.descriptorPool = pi->extra[i];
+        if ((r = real_alloc_sets(d, &ai2, sets)) == VK_SUCCESS) return r;
+    }
+    if (pi->n_extra < MAX_EXTRA && real_create_pool(d, &pi->ci, NULL, &pi->extra[pi->n_extra]) == VK_SUCCESS) {
+        ai2.descriptorPool = pi->extra[pi->n_extra++];
+        fprintf(stderr, "doomvk: pool %p ran dry, overflow pool #%u\n", (void *)ai->descriptorPool, pi->n_extra);
+        if ((r = real_alloc_sets(d, &ai2, sets)) == VK_SUCCESS) return r;
+    }
+    fprintf(stderr, "doomvk: vkAllocateDescriptorSets(pool %p, %u sets) failed: %d\n",
+            (void *)ai->descriptorPool, ai->descriptorSetCount, r);
+    return r;
+}
+
+static VkResult VKAPI_CALL hook_reset_pool(VkDevice d, VkDescriptorPool p, VkDescriptorPoolResetFlags f) {
+    PoolInfo *pi = find_pool(p);
+    if (pi) {
+        pi->full = 0;
+        for (uint32_t i = 0; i < pi->n_extra; i++) real_reset_pool(d, pi->extra[i], 0);
+    }
+    return real_reset_pool(d, p, f);
+}
+
+static void VKAPI_CALL hook_destroy_pool(VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) {
+    PoolInfo *pi = find_pool(p);
+    if (pi) {
+        for (uint32_t i = 0; i < pi->n_extra; i++) real_destroy_pool(d, pi->extra[i], NULL);
+        pthread_mutex_lock(&pools_lock);
+        pi->n_extra = 0;
+        __atomic_store_n(&pi->pool, (VkDescriptorPool)NULL, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&pools_lock);
+    }
+    real_destroy_pool(d, p, a);
+}
+
+// Logs frame rate, render size and where each frame's time goes (calls and ms per frame
+// for every Vulkan call that can block), every 5 s. The cost is two clock reads per hooked call.
+enum { S_SUBMIT, S_SUBMIT2, S_WAITFENCE, S_FENCESTAT, S_WAITSEM, S_SEMVAL, S_QIDLE, S_DIDLE, S_QUERY,
+       S_ACQUIRE, S_PRESENT, S_ENDCB, S_ALLOC, S_UPDATE, S_GFXPIPE, S_COMPPIPE,
+       S_DRAW, S_DRAWIDX, S_DRAWIND, S_DRAWIDXIND, S_DISPATCH, S_RPASS, S_RENDERING, S_BLIT, S_COPYIMG, S_CLEAR, S_QUERY_NR, S_FENCE_NR, S_QUERY_ERR, S_VFIXED, S_COUNT };
+static const char *stat_name[S_COUNT] = {"submit", "submit2", "waitFences", "fenceStatus", "waitSem",
+    "semValue", "queueIdle", "deviceIdle", "queryResults", "acquire", "present", "endCB", "allocSets",
+    "updateSets", "gfxPipes", "compPipes",
+    "draw", "drawIdx", "drawInd", "drawIdxInd", "dispatch", "renderPass", "rendering", "blit", "copyImg", "clearImg", "queryNotReady", "fenceNotReady", "queryError", "vertexFixed"};
+static uint64_t stat_calls[S_COUNT], stat_ns[S_COUNT];
+
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+static void stat_add(int i, uint64_t t0) {
+    __atomic_add_fetch(&stat_ns[i], now_ns() - t0, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&stat_calls[i], 1, __ATOMIC_RELAXED);
+}
+// Watchdog (diagnostics): every Vulkan call through TIMED is registered while it runs; a thread
+// logs any call still running after 5 s, i.e. a game thread stuck inside the driver.
+static struct { const char *name; uint64_t start; int reported; } inflight[64];
+static int inflight_enter(const char *name) {
+    for (int i = 0; i < 64; i++) {
+        const char *z = NULL;
+        if (__atomic_compare_exchange_n(&inflight[i].name, &z, name, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            inflight[i].start = now_ns(), inflight[i].reported = 0;
+            return i;
+        }
+    }
+    return -1;
+}
+static void inflight_leave(int i) {
+    if (i < 0) return;
+    if (inflight[i].reported) fprintf(stderr, "doomvk: watchdog: %s returned after %.1f s\n", inflight[i].name, (now_ns() - inflight[i].start) / 1e9);
+    __atomic_store_n(&inflight[i].name, NULL, __ATOMIC_RELEASE);
+}
+static void *watchdog(void *arg) {
+    (void)arg;
+    for (;;) {
+        sleep(5);
+        uint64_t t = now_ns();
+        for (int i = 0; i < 64; i++) {
+            const char *n = __atomic_load_n(&inflight[i].name, __ATOMIC_ACQUIRE);
+            if (n && !inflight[i].reported && t - inflight[i].start > 5000000000ull)
+                inflight[i].reported = 1, fprintf(stderr, "doomvk: watchdog: %s blocked for %.1f s\n", n, (t - inflight[i].start) / 1e9);
+        }
+    }
+    return NULL;
+}
+static void watchdog_start(void) {
+    static int started;
+    const char *v = getenv("DOOMVK_PROBE");
+    if (!v || !atoi(v) || __atomic_exchange_n(&started, 1, __ATOMIC_RELAXED)) return;
+    pthread_t th; pthread_create(&th, NULL, watchdog, NULL); pthread_detach(th);
+}
+#define TIMED(i, call) ({ int _w = inflight_enter(stat_name[i]); uint64_t _t = now_ns(); VkResult _r = (call); stat_add(i, _t); inflight_leave(_w); _r; })
+
+static void report(uint32_t frames, double secs) {
+    char line[1024];
+    int n = snprintf(line, sizeof line, "doomvk: %.1f fps |", frames / secs);
+    for (int i = 0; i < S_COUNT; i++) {
+        uint64_t c = __atomic_exchange_n(&stat_calls[i], 0, __ATOMIC_RELAXED);
+        uint64_t ns = __atomic_exchange_n(&stat_ns[i], 0, __ATOMIC_RELAXED);
+        if (c && n < (int)sizeof line - 64)
+            n += snprintf(line + n, sizeof line - n, " %s %.1f/f %.1fms/f", stat_name[i],
+                          (double)c / frames, ns / 1e6 / frames);
+    }
+    fprintf(stderr, "%s\n", line);
+}
+
+static PFN_vkQueuePresentKHR real_present;
+static PFN_vkCreateSwapchainKHR real_create_swapchain;
+
+
+// Diagnostics (DOOMVK_PROBE=1): every 5 s, read the frame about to be presented back to the CPU
+// and log how bright it is, to tell "the game renders black" from "the window shows nothing".
+static PFN_vkQueueSubmit r_submit;
+// Render targets the game creates (diagnostics): the probe reads back a 64x64 patch of each.
+#define MAX_RT 48
+static struct { VkImage img; int fmt; uint32_t w, h, bpp; } rts[MAX_RT];
+static pthread_mutex_t rt_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t fmt_bpp(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8_UNORM: return 1;
+    case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16_UNORM: return 2;
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32: case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+    case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32_UINT: return 4;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R32G32_SFLOAT: return 8;
+    case VK_FORMAT_R32G32B32A32_SFLOAT: return 16;
+    default: return 0;
+    }
+}
+static VkDevice probe_dev;
+static VkSwapchainKHR probe_sc;
+static VkExtent2D probe_ext;
+#define GD(name) ((PFN_##name)real_gdpa(probe_dev, #name))
+static void probe_frame(VkQueue q, const VkPresentInfoKHR *pi, VkPresentInfoKHR *out, VkSemaphore *sem_out) {
+    static VkCommandPool pool; static VkCommandBuffer cb; static VkBuffer buf; static VkDeviceMemory mem;
+    static VkFence fence; static VkSemaphore sem; static VkDeviceSize size; static void *map;
+    if (pi->swapchainCount != 1 || pi->pSwapchains[0] != probe_sc || !probe_dev) return;
+    VkDeviceSize need = (VkDeviceSize)probe_ext.width * probe_ext.height * 4;
+    if (!pool) {
+        VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0};
+        GD(vkCreateCommandPool)(probe_dev, &pci, NULL, &pool);
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        GD(vkAllocateCommandBuffers)(probe_dev, &ai, &cb);
+        VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        GD(vkCreateFence)(probe_dev, &fci, NULL, &fence);
+        VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        GD(vkCreateSemaphore)(probe_dev, &sci, NULL, &sem);
+    }
+    if (size < need) {
+        if (buf) GD(vkDestroyBuffer)(probe_dev, buf, NULL), GD(vkFreeMemory)(probe_dev, mem, NULL);
+        VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, need, VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        GD(vkCreateBuffer)(probe_dev, &bci, NULL, &buf);
+        VkMemoryRequirements mr; GD(vkGetBufferMemoryRequirements)(probe_dev, buf, &mr);
+        VkPhysicalDeviceMemoryProperties mp;
+        ((PFN_vkGetPhysicalDeviceMemoryProperties)dlsym(dlopen(REAL_MVK, RTLD_NOLOAD | RTLD_LAZY), "vkGetPhysicalDeviceMemoryProperties"))(probe_pd, &mp);
+        uint32_t t = 0, want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        while (t < mp.memoryTypeCount && !((mr.memoryTypeBits >> t & 1) && (mp.memoryTypes[t].propertyFlags & want) == want)) t++;
+        VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, t};
+        if (t == mp.memoryTypeCount || GD(vkAllocateMemory)(probe_dev, &mai, NULL, &mem)) { fprintf(stderr, "doomvk: probe: no host memory\n"); return; }
+        GD(vkBindBufferMemory)(probe_dev, buf, mem, 0);
+        GD(vkMapMemory)(probe_dev, mem, 0, VK_WHOLE_SIZE, 0, &map);
+        size = need;
+    }
+    uint32_t n = 0; GD(vkGetSwapchainImagesKHR)(probe_dev, probe_sc, &n, NULL);
+    VkImage imgs[16]; if (n > 16) return;
+    GD(vkGetSwapchainImagesKHR)(probe_dev, probe_sc, &n, imgs);
+    VkImage img = imgs[pi->pImageIndices[0]];
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    GD(vkBeginCommandBuffer)(cb, &bi);
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+        img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    GD(vkCmdPipelineBarrier)(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    VkBufferImageCopy c = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {probe_ext.width, probe_ext.height, 1}};
+    GD(vkCmdCopyImageToBuffer)(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &c);
+    b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT, b.dstAccessMask = 0;
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    GD(vkCmdPipelineBarrier)(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    static VkBuffer rtbuf; static VkDeviceMemory rtmem; static void *rtmap;
+    const VkDeviceSize slot = 64 * 64 * 16;
+    if (!rtbuf) {
+        VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, slot * MAX_RT, VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        GD(vkCreateBuffer)(probe_dev, &bci, NULL, &rtbuf);
+        VkMemoryRequirements mr; GD(vkGetBufferMemoryRequirements)(probe_dev, rtbuf, &mr);
+        VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, 0};
+        VkPhysicalDeviceMemoryProperties mp;
+        ((PFN_vkGetPhysicalDeviceMemoryProperties)dlsym(dlopen(REAL_MVK, RTLD_NOLOAD | RTLD_LAZY), "vkGetPhysicalDeviceMemoryProperties"))(probe_pd, &mp);
+        while (mai.memoryTypeIndex < mp.memoryTypeCount && !((mr.memoryTypeBits >> mai.memoryTypeIndex & 1) &&
+               (mp.memoryTypes[mai.memoryTypeIndex].propertyFlags & 6) == 6)) mai.memoryTypeIndex++;
+        GD(vkAllocateMemory)(probe_dev, &mai, NULL, &rtmem);
+        GD(vkBindBufferMemory)(probe_dev, rtbuf, rtmem, 0);
+        GD(vkMapMemory)(probe_dev, rtmem, 0, VK_WHOLE_SIZE, 0, &rtmap);
+    }
+    pthread_mutex_lock(&rt_lock);
+    __typeof__(rts) snap; memcpy(snap, rts, sizeof rts);
+    pthread_mutex_unlock(&rt_lock);
+    if (rtmap) memset(rtmap, 0, slot * MAX_RT);
+    for (int i = 0; i < MAX_RT && rtmap; i++) {
+        if (!snap[i].img) continue;
+        VkImageMemoryBarrier rb = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            snap[i].img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        GD(vkCmdPipelineBarrier)(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &rb);
+        uint32_t cw = snap[i].w < 64 ? snap[i].w : 64, ch = snap[i].h < 64 ? snap[i].h : 64;
+        VkBufferImageCopy rc = {slot * i, cw, ch, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            {(int32_t)(snap[i].w - cw) / 2, (int32_t)(snap[i].h - ch) / 2, 0}, {cw, ch, 1}};
+        GD(vkCmdCopyImageToBuffer)(cb, snap[i].img, VK_IMAGE_LAYOUT_GENERAL, rtbuf, 1, &rc);
+    }
+    GD(vkEndCommandBuffer)(cb);
+    VkPipelineStageFlags st[8] = {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
+    if (pi->waitSemaphoreCount > 8) return;
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, pi->waitSemaphoreCount, pi->pWaitSemaphores, st, 1, &cb, 1, &sem};
+    if (r_submit ? r_submit(q, 1, &si, fence) : GD(vkQueueSubmit)(q, 1, &si, fence)) return;
+    *out = *pi; *sem_out = sem;
+    out->waitSemaphoreCount = 1; out->pWaitSemaphores = sem_out;
+    GD(vkWaitForFences)(probe_dev, 1, &fence, VK_TRUE, 2000000000ull);
+    GD(vkResetFences)(probe_dev, 1, &fence);
+    for (int i = 0; i < MAX_RT && rtmap; i++) {
+        if (!snap[i].img) continue;
+        const uint8_t *b = (const uint8_t *)rtmap + slot * i;
+        uint32_t n = 64 * 64 * snap[i].bpp, nz = 0;
+        for (uint32_t k = 0; k < n; k++) nz += b[k] != 0;
+        fprintf(stderr, "doomvk: rt %d fmt %d %ux%u nonzero %.0f%%\n", i, snap[i].fmt, snap[i].w, snap[i].h, 100.0 * nz / n);
+    }
+    const uint8_t *px = map; uint64_t sum[4] = {0}, lit = 0, cnt = 0;
+    for (VkDeviceSize i = 0; i < need; i += 4 * 97, cnt++) {
+        for (int k = 0; k < 4; k++) sum[k] += px[i + k];
+        lit += (px[i] | px[i + 1] | px[i + 2]) > 8;
+    }
+    // Save the alpha channel (quarter size) as a greyscale BMP: shows any shapes hidden in a black frame.
+    char path[1024]; const char *home = getenv("HOME");
+    snprintf(path, sizeof path, "%s/DoomVK/probe-alpha.bmp", home ? home : "/tmp");
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        uint32_t w = probe_ext.width / 4, h = probe_ext.height / 4, row = (w * 3 + 3) & ~3u, sz = 54 + row * h;
+        uint8_t hdr[54] = {'B', 'M'};
+        memcpy(hdr + 2, &sz, 4); hdr[10] = 54; hdr[14] = 40; memcpy(hdr + 18, &w, 4);
+        int32_t nh = -(int32_t)h; memcpy(hdr + 22, &nh, 4); hdr[26] = 1; hdr[28] = 24;
+        fwrite(hdr, 1, 54, f);
+        uint8_t line[4096 * 3] = {0};
+        for (uint32_t y = 0; y < h && row <= sizeof line; y++) {
+            for (uint32_t x = 0; x < w; x++) {
+                const uint8_t *q = px + ((size_t)y * 4 * probe_ext.width + x * 4) * 4;
+                line[x * 3] = line[x * 3 + 1] = line[x * 3 + 2] = q[3];
+                if (q[0] | q[1] | q[2]) line[x * 3 + 2] = 255;  // any colour at all: mark red
+            }
+            fwrite(line, 1, row, f);
+        }
+        fclose(f);
+    }
+    fprintf(stderr, "doomvk: probe %ux%u avg B%llu G%llu R%llu A%llu, %.1f%% lit\n", probe_ext.width, probe_ext.height,
+            sum[0] / cnt, sum[1] / cnt, sum[2] / cnt, sum[3] / cnt, 100.0 * lit / cnt);
+}
+
+// Frame cap (DOOMVK_FPS_CAP=N): returns how long to sleep so presents come every 1/N s.
+// After a slow frame it restarts the schedule instead of rushing to catch up.
+static uint64_t frame_wait(uint64_t now, uint64_t *next, uint64_t interval) {
+    if (!*next || *next + interval < now) *next = now;
+    uint64_t wait = *next > now ? *next - now : 0;
+    *next += interval;
+    return wait;
+}
+
+static VkResult VKAPI_CALL hook_present(VkQueue q, const VkPresentInfoKHR *pi) {
+    // shortcut: plain statics, fine because idTech presents from a single render thread.
+    static uint32_t frames;
+    static uint64_t t0, next_present;
+    static int cap = -1;
+    if (cap < 0) { const char *c = getenv("DOOMVK_FPS_CAP"); cap = c ? atoi(c) : 0; }
+    if (cap > 0) {
+        uint64_t w = frame_wait(now_ns(), &next_present, 1000000000ull / cap);
+        if (w) { struct timespec ts = {(time_t)(w / 1000000000ull), (long)(w % 1000000000ull)}; nanosleep(&ts, NULL); }
+    }
+    uint64_t now = now_ns();
+    if (!t0) t0 = now;
+    if (++frames, now - t0 >= 5000000000ull) {
+        report(frames, (now - t0) / 1e9);
+        frames = 0;
+        t0 = now;
+        const char *pr = getenv("DOOMVK_PROBE");
+        VkPresentInfoKHR p2; VkSemaphore s2;
+        if (pr && atoi(pr) && (p2.sType = 0, probe_frame(q, pi, &p2, &s2), p2.sType)) return TIMED(S_PRESENT, real_present(q, &p2));
+    }
+    return TIMED(S_PRESENT, real_present(q, pi));
+}
+
+static VkResult VKAPI_CALL hook_create_swapchain(VkDevice d, const VkSwapchainCreateInfoKHR *ci,
+                                                 const VkAllocationCallbacks *a, VkSwapchainKHR *sc) {
+    // Vsync off unless DOOMVK_VSYNC=1: FIFO rounds every frame up to a whole refresh interval,
+    // and a macOS window is composited anyway, so immediate mode doesn't tear.
+    VkSwapchainCreateInfoKHR copy = *ci;
+    const char *vs = getenv("DOOMVK_VSYNC");
+    if (!(vs && atoi(vs))) copy.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    // A non-opaque layer shows a frame whose alpha is 0 as see-through (black on Wine's window).
+    copy.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    VkResult r = real_create_swapchain(d, &copy, a, sc);
+    if (r != VK_SUCCESS) r = real_create_swapchain(d, ci, a, sc), copy = *ci;
+    if (r == VK_SUCCESS) probe_dev = d, probe_sc = *sc, probe_ext = ci->imageExtent, watchdog_start();
+    fprintf(stderr, "doomvk: swapchain %ux%u, %u images, present mode %d (game asked %d), format %d space %d usage 0x%x alpha %d->%d -> %d\n",
+            ci->imageExtent.width, ci->imageExtent.height, ci->minImageCount, copy.presentMode, ci->presentMode,
+            ci->imageFormat, ci->imageColorSpace, ci->imageUsage, ci->compositeAlpha, copy.compositeAlpha, r);
+    return r;
+}
+
+static PFN_vkQueueSubmit r_submit;
+static PFN_vkQueueSubmit2 r_submit2;
+static PFN_vkWaitForFences r_waitfence;
+static PFN_vkGetFenceStatus r_fencestat;
+static PFN_vkWaitSemaphores r_waitsem;
+static PFN_vkGetSemaphoreCounterValue r_semval;
+static PFN_vkQueueWaitIdle r_qidle;
+static PFN_vkDeviceWaitIdle r_didle;
+static PFN_vkGetQueryPoolResults r_query;
+static PFN_vkAcquireNextImageKHR r_acquire;
+static PFN_vkEndCommandBuffer r_endcb;
+static PFN_vkUpdateDescriptorSets r_update;
+static PFN_vkCreateGraphicsPipelines r_gfxpipe;
+static PFN_vkCreateComputePipelines r_comppipe;
+
+
+// Diagnostics: remember what last happened to each fence, to explain one that never signals.
+static struct { VkFence f; VkFenceCreateFlags flags; uint32_t resets, polls; char op[120]; } fences[512];
+static pthread_mutex_t fence_lock = PTHREAD_MUTEX_INITIALIZER;
+static int fence_slot(VkFence f) {  // call with fence_lock held
+    int empty = -1;
+    for (int i = 0; i < 512; i++) { if (fences[i].f == f) return i; if (!fences[i].f && empty < 0) empty = i; }
+    if (empty >= 0) memset(&fences[empty], 0, sizeof fences[empty]), fences[empty].f = f;
+    return empty;
+}
+static void fence_note(VkFence f, const char *op) {
+    if (!f) return;
+    pthread_mutex_lock(&fence_lock);
+    int i = fence_slot(f);
+    if (i >= 0) snprintf(fences[i].op, sizeof fences[i].op, "%s", op), fences[i].polls = 0;
+    pthread_mutex_unlock(&fence_lock);
+}
+static PFN_vkCreateFence r_cfence;
+static VkResult VKAPI_CALL h_cfence(VkDevice d, const VkFenceCreateInfo *ci, const VkAllocationCallbacks *a, VkFence *f) {
+    VkResult r = r_cfence(d, ci, a, f);
+    if (r == VK_SUCCESS) {
+        pthread_mutex_lock(&fence_lock);
+        int i = fence_slot(*f);
+        if (i >= 0) fences[i].flags = ci->flags, snprintf(fences[i].op, sizeof fences[i].op, "created");
+        pthread_mutex_unlock(&fence_lock);
+    }
+    return r;
+}
+static PFN_vkResetFences r_rfence;
+static VkResult VKAPI_CALL h_rfence(VkDevice d, uint32_t n, const VkFence *f) {
+    pthread_mutex_lock(&fence_lock);
+    for (uint32_t k = 0; k < n; k++) { int i = fence_slot(f[k]); if (i >= 0) fences[i].resets++, snprintf(fences[i].op, sizeof fences[i].op, "reset"); }
+    pthread_mutex_unlock(&fence_lock);
+    return r_rfence(d, n, f);
+}
+static PFN_vkQueueBindSparse r_sparse;
+static VkResult VKAPI_CALL h_sparse(VkQueue q, uint32_t n, const VkBindSparseInfo *b, VkFence f) {
+    VkResult r = r_sparse(q, n, b, f);
+    char op[120]; snprintf(op, sizeof op, "bindSparse n=%u -> %d", n, r); fence_note(f, op);
+    return r;
+}
+static void fence_polled(VkFence f, VkResult r) {
+    if (r != VK_NOT_READY) return;
+    pthread_mutex_lock(&fence_lock);
+    int i = fence_slot(f);
+    if (i >= 0 && ++fences[i].polls == 50)
+        fprintf(stderr, "doomvk: fence %p not ready after 50 polls: created flags %u, resets %u, last: %s\n",
+                (void *)f, fences[i].flags, fences[i].resets, fences[i].op);
+    pthread_mutex_unlock(&fence_lock);
+}
+
+static VkResult VKAPI_CALL h_submit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) {
+    VkResult r = TIMED(S_SUBMIT, r_submit(q, n, s, f));
+    if (f) {
+        uint32_t cbs = 0, w = 0, sg = 0;
+        for (uint32_t k = 0; k < n; k++) cbs += s[k].commandBufferCount, w += s[k].waitSemaphoreCount, sg += s[k].signalSemaphoreCount;
+        char op[120]; snprintf(op, sizeof op, "submit q=%p n=%u cbs=%u waits=%u signals=%u -> %d", (void *)q, n, cbs, w, sg, r);
+        fence_note(f, op);
+    }
+    return r;
+}
+static VkResult VKAPI_CALL h_submit2(VkQueue q, uint32_t n, const VkSubmitInfo2 *s, VkFence f) {
+    VkResult r = TIMED(S_SUBMIT2, r_submit2(q, n, s, f));
+    char op[120]; snprintf(op, sizeof op, "submit2 q=%p n=%u -> %d", (void *)q, n, r); fence_note(f, op);
+    return r;
+}
+static VkResult VKAPI_CALL h_waitfence(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t t) { return TIMED(S_WAITFENCE, r_waitfence(d, n, f, all, t)); }
+static VkResult VKAPI_CALL h_fencestat(VkDevice d, VkFence f) {
+    VkResult r = TIMED(S_FENCESTAT, r_fencestat(d, f));
+    if (r == VK_NOT_READY) __atomic_add_fetch(&stat_calls[S_FENCE_NR], 1, __ATOMIC_RELAXED);
+    fence_polled(f, r);
+    return r;
+}
+static VkResult VKAPI_CALL h_waitsem(VkDevice d, const VkSemaphoreWaitInfo *w, uint64_t t) { return TIMED(S_WAITSEM, r_waitsem(d, w, t)); }
+static VkResult VKAPI_CALL h_semval(VkDevice d, VkSemaphore s, uint64_t *v) { return TIMED(S_SEMVAL, r_semval(d, s, v)); }
+static VkResult VKAPI_CALL h_qidle(VkQueue q) { return TIMED(S_QIDLE, r_qidle(q)); }
+static VkResult VKAPI_CALL h_didle(VkDevice d) { return TIMED(S_DIDLE, r_didle(d)); }
+static VkResult VKAPI_CALL h_query(VkDevice d, VkQueryPool p, uint32_t first, uint32_t n, size_t sz, void *data,
+                                   VkDeviceSize stride, VkQueryResultFlags fl) {
+    VkResult r = TIMED(S_QUERY, r_query(d, p, first, n, sz, data, stride, fl));
+    if (r == VK_NOT_READY) __atomic_add_fetch(&stat_calls[S_QUERY_NR], 1, __ATOMIC_RELAXED);
+    else if (r < 0) __atomic_add_fetch(&stat_calls[S_QUERY_ERR], 1, __ATOMIC_RELAXED);
+    return r;
+}
+static VkResult VKAPI_CALL h_acquire(VkDevice d, VkSwapchainKHR sc, uint64_t t, VkSemaphore s, VkFence f, uint32_t *i) {
+    VkResult r = TIMED(S_ACQUIRE, r_acquire(d, sc, t, s, f, i));
+    char op[120]; snprintf(op, sizeof op, "acquire -> %d", r); fence_note(f, op);
+    return r;
+}
+static VkResult VKAPI_CALL h_endcb(VkCommandBuffer cb) { return TIMED(S_ENDCB, r_endcb(cb)); }
+static VkResult VKAPI_CALL h_alloc(VkDevice d, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *s) { return TIMED(S_ALLOC, hook_alloc_sets(d, ai, s)); }
+static void VKAPI_CALL h_update(VkDevice d, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) {
+    uint64_t t = now_ns();
+    r_update(d, nw, w, nc, c);
+    stat_add(S_UPDATE, t);
+}
+// ---- Missing vertex inputs (Detroit) ----------------------------------------------------------
+// Vulkan drivers read a vertex shader input that the pipeline doesn't supply as zeros; Metal refuses
+// to build the pipeline ("Vertex attribute ... is missing from the vertex descriptor"). When a
+// pipeline fails, retry it with the vertex shader rewritten so each missing input is a Private
+// variable initialised to zero (OpConstantNull).
+
+// Returns malloc'd SPIR-V with every Input variable whose Location isn't in `have` (bit per
+// location) turned into a zero Private variable, or NULL if nothing is missing or it isn't safe.
+static __thread const char *vfix_why;  // why the last spv_zero_missing_inputs() gave up
+#define GIVE_UP(why) do { vfix_why = (why); goto done; } while (0)
+static uint32_t *spv_zero_missing_inputs(const uint32_t *code, size_t n, uint64_t have, size_t *out_n) {
+    vfix_why = "nothing missing";
+    if (n < 5 || code[0] != 0x07230203) return NULL;
+    uint32_t bound = code[3], version = code[1];
+    int32_t *loc = malloc(bound * sizeof *loc);
+    uint32_t *ptr_sc = calloc(bound, 4), *ptr_type = calloc(bound, 4), *ptr_at = calloc(bound, 4);
+    uint32_t *var_type = calloc(bound, 4), *var_sc = calloc(bound, 4);
+    uint8_t *mark = calloc(bound, 1);  // 1 = missing input variable, 2 = access chain into one
+    uint32_t *new_type = calloc(bound, 4), *new_init = calloc(bound, 4);
+    uint32_t *out = NULL;
+    int entries = 0, vertex = 0, builtin_ok = 1;
+    if (!loc || !ptr_sc || !ptr_type || !ptr_at || !var_type || !var_sc || !mark || !new_type || !new_init) GIVE_UP("out of memory");
+    for (uint32_t i = 0; i < bound; i++) loc[i] = -1;
+    size_t first_fn = n;
+    for (size_t o = 5; o < n;) {
+        uint32_t op = code[o] & 0xffff, wc = code[o] >> 16;
+        if (!wc || o + wc > n) GIVE_UP("bad SPIR-V");
+        const uint32_t *w = code + o;
+        if (op == 15) entries++, vertex = w[1] == 0;
+        else if (op == 71 && wc >= 4 && w[1] < bound) {
+            if (w[2] == 30) loc[w[1]] = (int32_t)w[3];
+            else if (w[2] == 11) loc[w[1]] = -2;  // built-in: never patch
+        } else if (op == 32 && wc == 4 && w[1] < bound) ptr_sc[w[1]] = w[2], ptr_type[w[1]] = w[3], ptr_at[w[1]] = (uint32_t)o;
+        else if (op == 59 && wc >= 4 && w[2] < bound) var_type[w[2]] = w[1], var_sc[w[2]] = w[3];
+        else if (op == 54 && first_fn == n) first_fn = o;
+        o += wc;
+    }
+    (void)builtin_ok;
+    if (entries != 1 || !vertex) GIVE_UP("not a single vertex entry point");
+    int missing = 0;
+    for (uint32_t id = 1; id < bound; id++)
+        if (var_sc[id] == 1 && loc[id] >= 0 && loc[id] < 64 && !(have >> loc[id] & 1) && var_type[id] < bound)
+            mark[id] = 1, missing++;
+    if (!missing) goto done;
+    // Only loads (and access chains that are only loaded) may touch the missing variables.
+    uint32_t chain_type[64], chain_id[64], nchain = 0;
+    for (size_t o = first_fn; o < n; o += code[o] >> 16) {
+        uint32_t op = code[o] & 0xffff, wc = code[o] >> 16;
+        for (uint32_t k = 1; k < wc; k++) {
+            uint32_t v = code[o + k];
+            if (v >= bound || !mark[v]) continue;
+            if (op == 61 && k == 3) continue;                                   // OpLoad
+            if ((op == 65 || op == 66) && k == 3 && mark[v] == 1 && nchain < 64 && code[o + 2] < bound) {
+                chain_type[nchain] = code[o + 1], chain_id[nchain++] = code[o + 2];
+                mark[code[o + 2]] = 2;
+                continue;
+            }
+            GIVE_UP(op == 65 || op == 66 ? "nested access chain" : "input used by an unsupported instruction");
+        }
+    }
+    // New ids: per pointee type, a Private pointer and a null constant, inserted after the Input pointer.
+    struct { uint32_t after, words[9], nw; } ins[128];
+    uint32_t nins = 0, next = bound;
+    uint32_t priv_of[128][2], npriv = 0;  // pointee type -> private pointer id
+    #define PRIV_PTR(T, AFTER) ({ uint32_t _t = (T), _r = 0; \
+        for (uint32_t _i = 0; _i < npriv; _i++) if (priv_of[_i][0] == _t) _r = priv_of[_i][1]; \
+        for (uint32_t _i = 1; !_r && _i < bound; _i++) if (ptr_sc[_i] == 6 && ptr_type[_i] == _t) _r = _i; \
+        if (!_r && npriv < 128 && nins < 128) { _r = next++; priv_of[npriv][0] = _t, priv_of[npriv++][1] = _r; \
+            ins[nins].after = (AFTER), ins[nins].nw = 4, ins[nins].words[0] = (4u << 16) | 32, ins[nins].words[1] = _r, \
+            ins[nins].words[2] = 6, ins[nins].words[3] = _t, nins++; } _r; })
+    for (uint32_t id = 1; id < bound; id++) {
+        if (mark[id] != 1) continue;
+        uint32_t pt = var_type[id], t = ptr_type[pt];
+        uint32_t pp = PRIV_PTR(t, ptr_at[pt]);
+        if (!pp || nins >= 128) GIVE_UP("too many new types");
+        uint32_t c = next++;
+        ins[nins].after = ptr_at[pt], ins[nins].nw = 3, ins[nins].words[0] = (3u << 16) | 46, ins[nins].words[1] = t,
+        ins[nins].words[2] = c, nins++;
+        new_type[id] = pp, new_init[id] = c;
+    }
+    uint32_t chain_new[64];
+    for (uint32_t i = 0; i < nchain; i++) {
+        uint32_t rt = chain_type[i];
+        if (rt >= bound || ptr_sc[rt] != 1) GIVE_UP("odd access chain type");
+        if (!(chain_new[i] = PRIV_PTR(ptr_type[rt], ptr_at[rt]))) GIVE_UP("too many new types");
+    }
+    #undef PRIV_PTR
+    out = malloc((n + nins * 9 + 16) * 4);
+    if (!out) goto done;
+    size_t m = 0;
+    memcpy(out, code, 20), out[3] = next, m = 5;
+    for (size_t o = 5; o < n;) {
+        uint32_t op = code[o] & 0xffff, wc = code[o] >> 16;
+        const uint32_t *w = code + o;
+        if (op == 15 && version < 0x10400) {  // drop the variables from the entry point's interface
+            size_t start = m, k = 3;
+            while (k < wc && (w[k] & 0xff000000) && (w[k] & 0xff0000) && (w[k] & 0xff00) && (w[k] & 0xff)) k++;
+            k++;  // past the word holding the string's terminating zero
+            for (uint32_t j = 0; j < wc && j < k; j++) out[m++] = w[j];
+            for (uint32_t j = (uint32_t)k; j < wc; j++) if (w[j] >= bound || mark[w[j]] != 1) out[m++] = w[j];
+            out[start] = (uint32_t)((m - start) << 16) | 15;
+        } else if ((op == 71 || op == 332 || op == 5632) && wc >= 2 && w[1] < bound && mark[w[1]] == 1) {
+            // decoration on a patched variable: drop
+        } else if (op == 59 && w[2] < bound && mark[w[2]] == 1) {
+            out[m++] = (5u << 16) | 59, out[m++] = new_type[w[2]], out[m++] = w[2], out[m++] = 6, out[m++] = new_init[w[2]];
+        } else {
+            for (uint32_t j = 0; j < wc; j++) out[m++] = w[j];
+            if ((op == 65 || op == 66) && w[2] < bound && mark[w[2]] == 2)
+                for (uint32_t i = 0; i < nchain; i++) if (chain_id[i] == w[2]) out[m - wc + 1] = chain_new[i];
+        }
+        for (uint32_t i = 0; i < nins; i++)
+            if (ins[i].after == o) for (uint32_t j = 0; j < ins[i].nw; j++) out[m++] = ins[i].words[j];
+        o += wc;
+    }
+    *out_n = m;
+done:
+    free(loc), free(ptr_sc), free(ptr_type), free(ptr_at), free(var_type), free(var_sc), free(mark), free(new_type), free(new_init);
+    return out;
+}
+
+// Vertex shader SPIR-V by module handle (open addressing; key 1 = deleted).
+#define MOD_CAP (1u << 17)
+static struct { VkShaderModule key; uint32_t *code; size_t n; } mods[MOD_CAP];
+static pthread_mutex_t mod_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t mod_hash(VkShaderModule m) { return (uint32_t)(((uint64_t)(uintptr_t)m >> 4) * 0x9E3779B97F4A7C15ull >> 47) & (MOD_CAP - 1); }
+static int spv_is_vertex(const uint32_t *c, size_t n) {
+    if (n < 5 || c[0] != 0x07230203) return 0;
+    for (size_t o = 5; o < n && (c[o] >> 16); o += c[o] >> 16)
+        if ((c[o] & 0xffff) == 15 && o + 1 < n && c[o + 1] == 0) return 1;
+        else if ((c[o] & 0xffff) == 54) break;
+    return 0;
+}
+static int vfix_on(void) { static int on = -1; if (on < 0) { const char *v = getenv("DOOMVK_FIX_VERTEX_INPUTS"); on = v && atoi(v); } return on; }
+static PFN_vkCreateShaderModule r_cmod;
+static VkResult VKAPI_CALL h_cmod(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *m) {
+    VkResult r = r_cmod(d, ci, a, m);
+    size_t n = ci->codeSize / 4;
+    if (r == VK_SUCCESS && vfix_on() && spv_is_vertex(ci->pCode, n)) {
+        uint32_t *copy = malloc(ci->codeSize);
+        if (copy) {
+            memcpy(copy, ci->pCode, ci->codeSize);
+            pthread_mutex_lock(&mod_lock);
+            uint32_t h = mod_hash(*m), i = 0;
+            while (i < MOD_CAP && mods[h].key && mods[h].key != (VkShaderModule)1) h = (h + 1) & (MOD_CAP - 1), i++;
+            if (i < MOD_CAP) mods[h].key = *m, mods[h].code = copy, mods[h].n = n, copy = NULL;
+            pthread_mutex_unlock(&mod_lock);
+            free(copy);
+        }
+    }
+    return r;
+}
+static PFN_vkDestroyShaderModule r_dmod;
+static void VKAPI_CALL h_dmod(VkDevice d, VkShaderModule m, const VkAllocationCallbacks *a) {
+    if (m && vfix_on()) {
+        pthread_mutex_lock(&mod_lock);
+        for (uint32_t h = mod_hash(m), i = 0; i < MOD_CAP && mods[h].key; h = (h + 1) & (MOD_CAP - 1), i++)
+            if (mods[h].key == m) { free(mods[h].code); mods[h].key = (VkShaderModule)1, mods[h].code = NULL; break; }
+        pthread_mutex_unlock(&mod_lock);
+    }
+    r_dmod(d, m, a);
+}
+// Patched copy of a vertex module for this pipeline, or VK_NULL_HANDLE.
+static VkShaderModule vfix_module(VkDevice d, const VkGraphicsPipelineCreateInfo *ci, uint32_t *stage) {
+    const VkPipelineVertexInputStateCreateInfo *vi = ci->pVertexInputState;
+    if (!vi) return VK_NULL_HANDLE;
+    uint64_t have = 0;
+    for (uint32_t k = 0; k < vi->vertexAttributeDescriptionCount; k++)
+        if (vi->pVertexAttributeDescriptions[k].location < 64) have |= 1ull << vi->pVertexAttributeDescriptions[k].location;
+    for (uint32_t s = 0; s < ci->stageCount; s++) {
+        if (ci->pStages[s].stage != VK_SHADER_STAGE_VERTEX_BIT) continue;
+        VkShaderModule m = ci->pStages[s].module;
+        uint32_t *fixed = NULL; size_t fn = 0;
+        pthread_mutex_lock(&mod_lock);
+        vfix_why = "vertex module not tracked";
+        for (uint32_t h = mod_hash(m), i = 0; m && i < MOD_CAP && mods[h].key; h = (h + 1) & (MOD_CAP - 1), i++)
+            if (mods[h].key == m) {
+                fixed = spv_zero_missing_inputs(mods[h].code, mods[h].n, have, &fn);
+                // Nothing missing, yet Metal says an input is: MoltenVK reused a conversion cached for another
+                // vertex layout of this module. A fresh copy of the module has an empty cache.
+                if (!fixed && !strcmp(vfix_why, "nothing missing") && (fixed = malloc(mods[h].n * 4)))
+                    memcpy(fixed, mods[h].code, mods[h].n * 4), fn = mods[h].n, vfix_why = "fresh copy";
+                break;
+            }
+        pthread_mutex_unlock(&mod_lock);
+        if (!fixed) {
+            char buf[1024]; int len = 0;
+            for (uint32_t k = 0; k < vi->vertexBindingDescriptionCount && len < 900; k++)
+                len += snprintf(buf + len, sizeof buf - len, " b%u:stride%u%s", vi->pVertexBindingDescriptions[k].binding,
+                                vi->pVertexBindingDescriptions[k].stride, vi->pVertexBindingDescriptions[k].inputRate ? "/inst" : "");
+            for (uint32_t k = 0; k < vi->vertexAttributeDescriptionCount && len < 900; k++)
+                len += snprintf(buf + len, sizeof buf - len, " L%u:b%u:f%d:+%u", vi->pVertexAttributeDescriptions[k].location,
+                                vi->pVertexAttributeDescriptions[k].binding, vi->pVertexAttributeDescriptions[k].format,
+                                vi->pVertexAttributeDescriptions[k].offset);
+            fprintf(stderr, "doomvk: vertex fix skipped: %s;%s\n", m ? vfix_why : "inline shader", buf);
+            return VK_NULL_HANDLE;
+        }
+        VkShaderModuleCreateInfo mci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, fn * 4, fixed};
+        VkShaderModule out = VK_NULL_HANDLE;
+        if (r_cmod(d, &mci, NULL, &out)) out = VK_NULL_HANDLE;
+        free(fixed);
+        *stage = s;
+        return out;
+    }
+    return VK_NULL_HANDLE;
+}
+
+static VkResult VKAPI_CALL h_gfxpipe(VkDevice d, VkPipelineCache pc, uint32_t n, const VkGraphicsPipelineCreateInfo *ci,
+                                     const VkAllocationCallbacks *a, VkPipeline *p) {
+    VkResult r = TIMED(S_GFXPIPE, r_gfxpipe(d, pc, n, ci, a, p));
+    if (r < 0 && vfix_on()) {  // retry each failed pipeline with missing vertex inputs zeroed
+        VkResult all = VK_SUCCESS;
+        for (uint32_t i = 0; i < n; i++) {
+            if (p[i]) continue;
+            uint32_t s = 0;
+            VkShaderModule m = vfix_module(d, &ci[i], &s);
+            VkResult ri = r;
+            if (m && ci[i].stageCount <= 8) {
+                VkPipelineShaderStageCreateInfo st[8];
+                memcpy(st, ci[i].pStages, ci[i].stageCount * sizeof *st);
+                st[s].module = m;
+                VkGraphicsPipelineCreateInfo c = ci[i];
+                c.pStages = st;
+                // No pipeline cache on the retry: MoltenVK's cache is keyed by SPIR-V content, so it would hand
+                // back the conversion that was made for a different vertex layout.
+                ri = r_gfxpipe(d, VK_NULL_HANDLE, 1, &c, a, &p[i]);
+            }
+            if (m) r_dmod(d, m, NULL);
+            if (m && ri < 0) fprintf(stderr, "doomvk: vertex fix (%s) applied but pipeline still failed: %d\n", vfix_why, ri);
+            if (ri < 0) all = ri;
+            else __atomic_add_fetch(&stat_calls[S_VFIXED], 1, __ATOMIC_RELAXED);
+        }
+        r = all;
+    }
+    if (r < 0) fprintf(stderr, "doomvk: %u graphics pipelines failed: %d\n", n, r);
+    return r;
+}
+static VkResult VKAPI_CALL h_comppipe(VkDevice d, VkPipelineCache pc, uint32_t n, const VkComputePipelineCreateInfo *ci,
+                                      const VkAllocationCallbacks *a, VkPipeline *p) {
+    VkResult r = TIMED(S_COMPPIPE, r_comppipe(d, pc, n, ci, a, p));
+    if (r < 0) fprintf(stderr, "doomvk: %u compute pipelines failed: %d\n", n, r);
+    return r;
+}
+
+// Diagnostics: log images that need MoltenVK's special view emulation (2D-on-3D, block texel views).
+static PFN_vkCreateImage r_createimg;
+static VkResult VKAPI_CALL h_createimg(VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *img) {
+    VkResult r = r_createimg(d, ci, a, img);
+    uint32_t bpp = fmt_bpp(ci->format);
+    if (r == VK_SUCCESS && bpp && ci->imageType == VK_IMAGE_TYPE_2D && ci->samples == VK_SAMPLE_COUNT_1_BIT &&
+        ci->extent.width >= 256 && (ci->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) &&
+        (ci->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+        pthread_mutex_lock(&rt_lock);
+        for (int i = 0; i < MAX_RT; i++)
+            if (!rts[i].img) { rts[i].img = *img, rts[i].fmt = ci->format, rts[i].w = ci->extent.width, rts[i].h = ci->extent.height, rts[i].bpp = bpp; break; }
+        pthread_mutex_unlock(&rt_lock);
+    }
+    if (ci->flags & (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT | VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT))
+        fprintf(stderr, "doomvk: image type %d fmt %d %ux%ux%u layers %u mips %u flags 0x%x usage 0x%x -> %d\n", ci->imageType,
+                ci->format, ci->extent.width, ci->extent.height, ci->extent.depth, ci->arrayLayers, ci->mipLevels, ci->flags, ci->usage, r);
+    return r;
+}
+
+static PFN_vkCreateQueryPool r_qpool;
+static VkResult VKAPI_CALL h_qpool(VkDevice d, const VkQueryPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkQueryPool *p) {
+    VkResult r = r_qpool(d, ci, a, p);
+    fprintf(stderr, "doomvk: query pool type %d count %u stats 0x%x -> %d\n", ci->queryType, ci->queryCount, ci->pipelineStatistics, r);
+    return r;
+}
+
+// Diagnostics: what the game gets when it saves or loads its pipeline cache.
+static PFN_vkGetPipelineCacheData r_pcdata;
+// MoltenVK's cache holds converted shader source for every pipeline: 2.2 GB for Detroit's 99k pipelines,
+// which the game cannot write (it overflows a 32-bit size, leaves an empty file and marks the cache
+// corrupt). Above 1 GiB, hand out a placeholder instead: the standard header plus a marked block.
+// When the game loads that placeholder again, MoltenVK gets an empty cache.
+#define FAKE_CACHE_TAG "DOOMVK placeholder pipeline cache"
+#define FAKE_CACHE_SIZE (32 + 4096)
+static VkPipelineCache big_caches[16];
+static VkResult VKAPI_CALL h_pcdata(VkDevice d, VkPipelineCache c, size_t *size, void *data) {
+    int big = 0;
+    for (int i = 0; i < 16; i++) big |= __atomic_load_n(&big_caches[i], __ATOMIC_RELAXED) == c;
+    if (!big) {
+        size_t real = 0;
+        VkResult r = r_pcdata(d, c, &real, NULL);
+        if (r == VK_SUCCESS && real > (1ull << 30)) {
+            fprintf(stderr, "doomvk: pipeline cache is %zu bytes, giving the game a placeholder instead\n", real);
+            for (int i = 0; i < 16; i++) {
+                VkPipelineCache z = VK_NULL_HANDLE;
+                if (__atomic_compare_exchange_n(&big_caches[i], &z, c, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) break;
+            }
+            big = 1;
+        }
+    }
+    if (!big) return r_pcdata(d, c, size, data);
+    // The game saves only once the cache passes some size, so grow the placeholder 1 MB per size query
+    // until it asks for the data, then keep that size.
+    static size_t fake = FAKE_CACHE_SIZE, saved;
+    if (!data) {
+        if (!__atomic_load_n(&saved, __ATOMIC_RELAXED) && fake < (1536ull << 20)) fake += 1 << 20;
+        *size = fake;
+        return VK_SUCCESS;
+    }
+    size_t n = *size < fake ? *size : fake;
+    if (!saved) fprintf(stderr, "doomvk: game saved the placeholder pipeline cache at %zu bytes\n", n);
+    __atomic_store_n(&saved, 1, __ATOMIC_RELAXED);
+    VkPhysicalDeviceProperties pp;
+    ((PFN_vkGetPhysicalDeviceProperties)dlsym(dlopen(REAL_MVK, RTLD_NOLOAD | RTLD_LAZY), "vkGetPhysicalDeviceProperties"))(probe_pd, &pp);
+    uint8_t blob[FAKE_CACHE_SIZE] = {0};
+    uint32_t w[4] = {32, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, pp.vendorID, pp.deviceID};
+    memcpy(blob, w, 16), memcpy(blob + 16, pp.pipelineCacheUUID, 16), memcpy(blob + 32, FAKE_CACHE_TAG, sizeof FAKE_CACHE_TAG);
+    memcpy(data, blob, n < FAKE_CACHE_SIZE ? n : FAKE_CACHE_SIZE);
+    if (n > FAKE_CACHE_SIZE) memset((uint8_t *)data + FAKE_CACHE_SIZE, 0, n - FAKE_CACHE_SIZE);
+    *size = n;
+    return n < fake ? VK_INCOMPLETE : VK_SUCCESS;
+}
+static PFN_vkMergePipelineCaches r_pcmerge;
+static VkResult VKAPI_CALL h_pcmerge(VkDevice d, VkPipelineCache dst, uint32_t n, const VkPipelineCache *src) {
+    uint64_t t = now_ns();
+    VkResult r = r_pcmerge(d, dst, n, src);
+    fprintf(stderr, "doomvk: vkMergePipelineCaches(%u) -> %d, %.1f s\n", n, r, (now_ns() - t) / 1e9);
+    return r;
+}
+static PFN_vkDestroyPipelineCache r_pcdestroy;
+static void VKAPI_CALL h_pcdestroy(VkDevice d, VkPipelineCache c, const VkAllocationCallbacks *a) {
+    fprintf(stderr, "doomvk: vkDestroyPipelineCache\n");
+    r_pcdestroy(d, c, a);
+}
+static PFN_vkCreatePipelineCache r_pccreate;
+static VkResult VKAPI_CALL h_pccreate(VkDevice d, const VkPipelineCacheCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineCache *c) {
+    VkPipelineCacheCreateInfo copy = *ci;
+    if (ci->initialDataSize >= 32 + sizeof FAKE_CACHE_TAG &&
+        !memcmp((const uint8_t *)ci->pInitialData + 32, FAKE_CACHE_TAG, sizeof FAKE_CACHE_TAG))
+        copy.initialDataSize = 0, copy.pInitialData = NULL, fprintf(stderr, "doomvk: game loaded the placeholder pipeline cache\n");
+    else if (ci->initialDataSize)
+        fprintf(stderr, "doomvk: vkCreatePipelineCache(initial %zu bytes)\n", ci->initialDataSize);
+    return r_pccreate(d, &copy, a, c);
+}
+
+
+// MoltenVK 1.4.2 aborts ("mutex lock failed") in vkDestroyImage when the image's memory was freed first,
+// which Vulkan allows and Detroit does when it rebuilds render targets. So a free of memory that still has
+// live images or buffers bound waits until the last of them is destroyed.
+typedef struct { uint64_t k, v; } kv;  // open addressing, key 0 = empty, deletion by backward shift
+#define KV_CAP (1u << 20)
+static uint32_t kv_h(uint64_t k) { return (uint32_t)((k >> 3) * 0x9E3779B97F4A7C15ull >> 44) & (KV_CAP - 1); }
+static kv *kv_get(kv *t, uint64_t k, int add) {
+    for (uint32_t h = kv_h(k), i = 0; i < KV_CAP; h = (h + 1) & (KV_CAP - 1), i++) {
+        if (t[h].k == k) return &t[h];
+        if (!t[h].k) return add ? (t[h].k = k, t[h].v = 0, &t[h]) : NULL;
+    }
+    return NULL;
+}
+static void kv_del(kv *t, kv *e) {
+    uint32_t i = (uint32_t)(e - t);
+    for (uint32_t j = (i + 1) & (KV_CAP - 1); t[j].k; j = (j + 1) & (KV_CAP - 1))
+        if (((j - kv_h(t[j].k)) & (KV_CAP - 1)) >= ((j - i) & (KV_CAP - 1))) t[i] = t[j], i = j;  // t[j] may move up into the hole
+    t[i].k = 0;
+}
+static kv bound[KV_CAP];   // image or buffer -> its memory
+static kv memrefs[KV_CAP];  // memory -> live objects bound to it, top bit = the game already freed it
+#define FREED (1ull << 63)
+static pthread_mutex_t mem_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t deferred_frees;
+static PFN_vkFreeMemory r_freemem;
+static void track_bind(uint64_t obj, VkDeviceMemory mem) {
+    if (!obj || !mem) return;
+    pthread_mutex_lock(&mem_lock);
+    kv *b = kv_get(bound, obj, 1), *m = kv_get(memrefs, (uint64_t)mem, 1);
+    if (b && m) b->v = (uint64_t)mem, m->v++;
+    pthread_mutex_unlock(&mem_lock);
+}
+static void track_destroy(VkDevice d, uint64_t obj) {  // call after the object is destroyed
+    VkDeviceMemory free_now = VK_NULL_HANDLE;
+    pthread_mutex_lock(&mem_lock);
+    kv *b = obj ? kv_get(bound, obj, 0) : NULL;
+    if (b) {
+        kv *m = kv_get(memrefs, b->v, 0);
+        kv_del(bound, b);
+        if (m && (--m->v & ~FREED) == 0) {
+            if (m->v & FREED) free_now = (VkDeviceMemory)m->k;
+            kv_del(memrefs, m);
+        }
+    }
+    pthread_mutex_unlock(&mem_lock);
+    // shortcut: the deferred free passes no allocator; winevulkan never hands app allocators to the host driver.
+    if (free_now) r_freemem(d, free_now, NULL);
+}
+static void VKAPI_CALL h_freemem(VkDevice d, VkDeviceMemory mem, const VkAllocationCallbacks *a) {
+    pthread_mutex_lock(&mem_lock);
+    kv *m = mem ? kv_get(memrefs, (uint64_t)mem, 0) : NULL;
+    int defer = m && (m->v & ~FREED);
+    if (defer) m->v |= FREED;
+    else if (m) kv_del(memrefs, m);
+    pthread_mutex_unlock(&mem_lock);
+    if (!defer) { r_freemem(d, mem, a); return; }
+    uint32_t n = __atomic_add_fetch(&deferred_frees, 1, __ATOMIC_RELAXED);
+    if (n <= 3 || n % 1000 == 0) fprintf(stderr, "doomvk: memory freed before its images/buffers, deferred (%u so far)\n", n);
+}
+static PFN_vkBindImageMemory r_bindimg;
+static VkResult VKAPI_CALL h_bindimg(VkDevice d, VkImage img, VkDeviceMemory mem, VkDeviceSize off) {
+    VkResult r = r_bindimg(d, img, mem, off);
+    if (r == VK_SUCCESS) track_bind((uint64_t)img, mem);
+    return r;
+}
+static PFN_vkBindImageMemory2 r_bindimg2;
+static VkResult VKAPI_CALL h_bindimg2(VkDevice d, uint32_t n, const VkBindImageMemoryInfo *bi) {
+    VkResult r = r_bindimg2(d, n, bi);
+    if (r == VK_SUCCESS) for (uint32_t i = 0; i < n; i++) track_bind((uint64_t)bi[i].image, bi[i].memory);
+    return r;
+}
+static PFN_vkBindBufferMemory r_bindbuf;
+static VkResult VKAPI_CALL h_bindbuf(VkDevice d, VkBuffer buf, VkDeviceMemory mem, VkDeviceSize off) {
+    VkResult r = r_bindbuf(d, buf, mem, off);
+    if (r == VK_SUCCESS) track_bind((uint64_t)buf, mem);
+    return r;
+}
+static PFN_vkBindBufferMemory2 r_bindbuf2;
+static VkResult VKAPI_CALL h_bindbuf2(VkDevice d, uint32_t n, const VkBindBufferMemoryInfo *bi) {
+    VkResult r = r_bindbuf2(d, n, bi);
+    if (r == VK_SUCCESS) for (uint32_t i = 0; i < n; i++) track_bind((uint64_t)bi[i].buffer, bi[i].memory);
+    return r;
+}
+static PFN_vkDestroyBuffer r_destroybuf;
+static void VKAPI_CALL h_destroybuf(VkDevice d, VkBuffer buf, const VkAllocationCallbacks *a) {
+    r_destroybuf(d, buf, a);
+    track_destroy(d, (uint64_t)buf);
+}
+static PFN_vkDestroyImage r_destroyimg;
+static void VKAPI_CALL h_destroyimg(VkDevice d, VkImage img, const VkAllocationCallbacks *a) {
+    pthread_mutex_lock(&rt_lock);
+    for (int i = 0; i < MAX_RT; i++) if (rts[i].img == img) rts[i].img = VK_NULL_HANDLE;
+    pthread_mutex_unlock(&rt_lock);
+    r_destroyimg(d, img, a);
+    track_destroy(d, (uint64_t)img);
+}
+
+// Command counters (diagnostics): how much each frame actually draws.
+#define COUNTED(i, T, name, params, args) static T r_##name; \
+    static void VKAPI_CALL h_##name params { __atomic_add_fetch(&stat_calls[i], 1, __ATOMIC_RELAXED); r_##name args; }
+COUNTED(S_DRAW, PFN_vkCmdDraw, draw, (VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, uint32_t e), (c, a, b, d, e))
+COUNTED(S_DRAWIDX, PFN_vkCmdDrawIndexed, drawidx, (VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, int32_t e, uint32_t f), (c, a, b, d, e, f))
+COUNTED(S_DRAWIND, PFN_vkCmdDrawIndirect, drawind, (VkCommandBuffer c, VkBuffer b, VkDeviceSize o, uint32_t n, uint32_t st), (c, b, o, n, st))
+COUNTED(S_DRAWIDXIND, PFN_vkCmdDrawIndexedIndirect, drawidxind, (VkCommandBuffer c, VkBuffer b, VkDeviceSize o, uint32_t n, uint32_t st), (c, b, o, n, st))
+COUNTED(S_DISPATCH, PFN_vkCmdDispatch, dispatch, (VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z), (c, x, y, z))
+COUNTED(S_RPASS, PFN_vkCmdBeginRenderPass, rpass, (VkCommandBuffer c, const VkRenderPassBeginInfo *b, VkSubpassContents sc), (c, b, sc))
+COUNTED(S_RENDERING, PFN_vkCmdBeginRendering, rendering, (VkCommandBuffer c, const VkRenderingInfo *ri), (c, ri))
+COUNTED(S_BLIT, PFN_vkCmdBlitImage, blit, (VkCommandBuffer c, VkImage si, VkImageLayout sl, VkImage di, VkImageLayout dl, uint32_t n, const VkImageBlit *r, VkFilter f), (c, si, sl, di, dl, n, r, f))
+COUNTED(S_COPYIMG, PFN_vkCmdCopyImage, copyimg, (VkCommandBuffer c, VkImage si, VkImageLayout sl, VkImage di, VkImageLayout dl, uint32_t n, const VkImageCopy *r), (c, si, sl, di, dl, n, r))
+COUNTED(S_CLEAR, PFN_vkCmdClearColorImage, clear, (VkCommandBuffer c, VkImage i, VkImageLayout l, const VkClearColorValue *v, uint32_t n, const VkImageSubresourceRange *r), (c, i, l, v, n, r))
+
+static const struct { const char *name; void **real; void *hook; } timed_hooks[] = {
+    {"vkCreateImage", (void **)&r_createimg, (void *)h_createimg},
+    {"vkDestroyImage", (void **)&r_destroyimg, (void *)h_destroyimg},
+    {"vkDestroyBuffer", (void **)&r_destroybuf, (void *)h_destroybuf},
+    {"vkFreeMemory", (void **)&r_freemem, (void *)h_freemem},
+    {"vkBindImageMemory", (void **)&r_bindimg, (void *)h_bindimg},
+    {"vkBindImageMemory2", (void **)&r_bindimg2, (void *)h_bindimg2},
+    {"vkBindImageMemory2KHR", (void **)&r_bindimg2, (void *)h_bindimg2},
+    {"vkBindBufferMemory", (void **)&r_bindbuf, (void *)h_bindbuf},
+    {"vkBindBufferMemory2", (void **)&r_bindbuf2, (void *)h_bindbuf2},
+    {"vkBindBufferMemory2KHR", (void **)&r_bindbuf2, (void *)h_bindbuf2},
+    {"vkCreateQueryPool", (void **)&r_qpool, (void *)h_qpool},
+    {"vkCreateShaderModule", (void **)&r_cmod, (void *)h_cmod},
+    {"vkGetPipelineCacheData", (void **)&r_pcdata, (void *)h_pcdata},
+    {"vkCreatePipelineCache", (void **)&r_pccreate, (void *)h_pccreate},
+    {"vkMergePipelineCaches", (void **)&r_pcmerge, (void *)h_pcmerge},
+    {"vkDestroyPipelineCache", (void **)&r_pcdestroy, (void *)h_pcdestroy},
+    {"vkDestroyShaderModule", (void **)&r_dmod, (void *)h_dmod},
+    {"vkCreateFence", (void **)&r_cfence, (void *)h_cfence},
+    {"vkResetFences", (void **)&r_rfence, (void *)h_rfence},
+    {"vkQueueBindSparse", (void **)&r_sparse, (void *)h_sparse},
+    {"vkCmdDraw", (void **)&r_draw, (void *)h_draw},
+    {"vkCmdDrawIndexed", (void **)&r_drawidx, (void *)h_drawidx},
+    {"vkCmdDrawIndirect", (void **)&r_drawind, (void *)h_drawind},
+    {"vkCmdDrawIndexedIndirect", (void **)&r_drawidxind, (void *)h_drawidxind},
+    {"vkCmdDispatch", (void **)&r_dispatch, (void *)h_dispatch},
+    {"vkCmdBeginRenderPass", (void **)&r_rpass, (void *)h_rpass},
+    {"vkCmdBeginRendering", (void **)&r_rendering, (void *)h_rendering},
+    {"vkCmdBeginRenderingKHR", (void **)&r_rendering, (void *)h_rendering},
+    {"vkCmdBlitImage", (void **)&r_blit, (void *)h_blit},
+    {"vkCmdCopyImage", (void **)&r_copyimg, (void *)h_copyimg},
+    {"vkCmdClearColorImage", (void **)&r_clear, (void *)h_clear},
+    {"vkQueueSubmit", (void **)&r_submit, (void *)h_submit},
+    {"vkQueueSubmit2", (void **)&r_submit2, (void *)h_submit2},
+    {"vkQueueSubmit2KHR", (void **)&r_submit2, (void *)h_submit2},
+    {"vkWaitForFences", (void **)&r_waitfence, (void *)h_waitfence},
+    {"vkGetFenceStatus", (void **)&r_fencestat, (void *)h_fencestat},
+    {"vkWaitSemaphores", (void **)&r_waitsem, (void *)h_waitsem},
+    {"vkWaitSemaphoresKHR", (void **)&r_waitsem, (void *)h_waitsem},
+    {"vkGetSemaphoreCounterValue", (void **)&r_semval, (void *)h_semval},
+    {"vkGetSemaphoreCounterValueKHR", (void **)&r_semval, (void *)h_semval},
+    {"vkQueueWaitIdle", (void **)&r_qidle, (void *)h_qidle},
+    {"vkDeviceWaitIdle", (void **)&r_didle, (void *)h_didle},
+    {"vkGetQueryPoolResults", (void **)&r_query, (void *)h_query},
+    {"vkAcquireNextImageKHR", (void **)&r_acquire, (void *)h_acquire},
+    {"vkEndCommandBuffer", (void **)&r_endcb, (void *)h_endcb},
+    {"vkUpdateDescriptorSets", (void **)&r_update, (void *)h_update},
+    {"vkCreateGraphicsPipelines", (void **)&r_gfxpipe, (void *)h_gfxpipe},
+    {"vkCreateComputePipelines", (void **)&r_comppipe, (void *)h_comppipe},
+};
+
+static PFN_vkVoidFunction device_hook(const char *name, PFN_vkVoidFunction f) {
+    for (size_t i = 0; i < sizeof timed_hooks / sizeof *timed_hooks; i++)
+        if (!strcmp(name, timed_hooks[i].name)) {
+            *timed_hooks[i].real = (void *)f;
+            return (PFN_vkVoidFunction)timed_hooks[i].hook;
+        }
+    if (!strcmp(name, "vkQueuePresentKHR")) {
+        real_present = (PFN_vkQueuePresentKHR)f;
+        return (PFN_vkVoidFunction)hook_present;
+    }
+    if (!strcmp(name, "vkCreateSwapchainKHR")) {
+        real_create_swapchain = (PFN_vkCreateSwapchainKHR)f;
+        return (PFN_vkVoidFunction)hook_create_swapchain;
+    }
+    if (!strcmp(name, "vkCreateDescriptorPool")) {
+        real_create_pool = (PFN_vkCreateDescriptorPool)f;
+        return (PFN_vkVoidFunction)hook_create_pool;
+    }
+    if (!strcmp(name, "vkAllocateDescriptorSets")) {
+        real_alloc_sets = (PFN_vkAllocateDescriptorSets)f;
+        return (PFN_vkVoidFunction)h_alloc;
+    }
+    if (!strcmp(name, "vkResetDescriptorPool")) {
+        real_reset_pool = (PFN_vkResetDescriptorPool)f;
+        return (PFN_vkVoidFunction)hook_reset_pool;
+    }
+    if (!strcmp(name, "vkDestroyDescriptorPool")) {
+        real_destroy_pool = (PFN_vkDestroyDescriptorPool)f;
+        return (PFN_vkVoidFunction)hook_destroy_pool;
+    }
+    return f;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice dev, const char *name) {
+    if (!load_real() || !real_gdpa) return NULL;
+    PFN_vkVoidFunction f = real_gdpa(dev, name);
+    if (!f) return f;
+    if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
+    return device_hook(name, f);
+}
+
+static int load_real(void) {
+    if (real_gipa) return 1;
+    void *h = dlopen(REAL_MVK, RTLD_NOW);
+    if (h) real_gipa = (PFN_vkGetInstanceProcAddr)dlsym(h, "vkGetInstanceProcAddr");
+    if (h) real_gdpa = (PFN_vkGetDeviceProcAddr)dlsym(h, "vkGetDeviceProcAddr");
+    if (!real_gipa) fprintf(stderr, "doomvk: cannot load %s: %s\n", REAL_MVK, dlerror());
+    return real_gipa != NULL;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance inst, const char *name) {
+    if (!load_real()) return NULL;
+    PFN_vkVoidFunction f = real_gipa(inst, name);
+    if (!f || !inst) return f;
+    if (!strcmp(name, "vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)vkGetInstanceProcAddr;
+    if (!strcmp(name, "vkGetDeviceProcAddr")) {
+        real_gdpa = (PFN_vkGetDeviceProcAddr)f;
+        return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
+    }
+    if (!strcmp(name, "vkGetPhysicalDeviceProperties")) {
+        real_props = (PFN_vkGetPhysicalDeviceProperties)f;
+        return (PFN_vkVoidFunction)hook_props;
+    }
+    if (!strcmp(name, "vkGetPhysicalDeviceProperties2")) {
+        real_props2 = (PFN_vkGetPhysicalDeviceProperties2)f;
+        return (PFN_vkVoidFunction)hook_props2;
+    }
+    if (!strcmp(name, "vkGetPhysicalDeviceProperties2KHR")) {
+        real_props2khr = (PFN_vkGetPhysicalDeviceProperties2)f;
+        return (PFN_vkVoidFunction)hook_props2khr;
+    }
+    if (!strcmp(name, "vkCreateDevice")) {
+        real_features = (PFN_vkGetPhysicalDeviceFeatures)real_gipa(inst, "vkGetPhysicalDeviceFeatures");
+        if (!real_features) return f;
+        real_create_device = (PFN_vkCreateDevice)f;
+        return (PFN_vkVoidFunction)hook_create_device;
+    }
+    return device_hook(name, f);
+}
+
+#ifdef DOOMVK_TEST
+static uint64_t fake_freed;
+static void VKAPI_CALL fake_free_impl(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) { (void)d, (void)a; fake_freed = (uint64_t)m; }
+#include <assert.h>
+#include <stdint.h>
+static uint32_t seen_sets, seen_count, next_handle = 1, resets, destroys;
+static VkDescriptorPool dry_pool;  // fake MoltenVK: this pool always "runs dry"
+static VkResult VKAPI_CALL fake_create_pool(VkDevice d, const VkDescriptorPoolCreateInfo *ci,
+                                            const VkAllocationCallbacks *a, VkDescriptorPool *pool) {
+    seen_sets = ci->maxSets;
+    seen_count = ci->pPoolSizes[0].descriptorCount;
+    *pool = (VkDescriptorPool)(uintptr_t)next_handle++;
+    return VK_SUCCESS;
+}
+static VkResult VKAPI_CALL fake_alloc(VkDevice d, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *sets) {
+    if (ai->descriptorPool == dry_pool) return VK_ERROR_OUT_OF_POOL_MEMORY;
+    sets[0] = (VkDescriptorSet)(uintptr_t)ai->descriptorPool;  // remember which pool served it
+    return VK_SUCCESS;
+}
+static VkResult VKAPI_CALL fake_reset(VkDevice d, VkDescriptorPool p, VkDescriptorPoolResetFlags f) { resets++; return VK_SUCCESS; }
+static void VKAPI_CALL fake_destroy(VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) { destroys++; }
+int main(void) {
+    VkPhysicalDeviceFeatures sup = {0}, req = {0};
+    sup.wideLines = VK_TRUE;
+    req.wideLines = req.geometryShader = req.shaderCullDistance = VK_TRUE;
+    mask_features(&req, &sup);
+    assert(req.wideLines && !req.geometryShader && !req.shaderCullDistance);
+    VkPhysicalDeviceSubgroupProperties sg = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    sg.supportedStages = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+    VkPhysicalDeviceProperties2 p = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sg};
+    fix_stages(&p);
+    assert(sg.supportedStages & VK_SHADER_STAGE_VERTEX_BIT);
+
+    real_create_pool = fake_create_pool; real_alloc_sets = fake_alloc;
+    real_reset_pool = fake_reset; real_destroy_pool = fake_destroy;
+    // pool hook scales sizes and maxSets, leaves the caller's struct alone
+    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10};
+    VkDescriptorPoolCreateInfo pci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 3, 1, &ps};
+    VkDescriptorPool pool;
+    assert(hook_create_pool(NULL, &pci, NULL, &pool) == VK_SUCCESS);
+    assert(seen_sets == 3 * 4 && seen_count == 10 * 4 && ps.descriptorCount == 10);
+
+    // dry pool -> served from an overflow pool created with the same scaled sizes
+    dry_pool = pool;
+    VkDescriptorSet set;
+    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, pool, 1, NULL};
+    assert(hook_alloc_sets(NULL, &ai, &set) == VK_SUCCESS);
+    PoolInfo *pi = find_pool(pool);
+    assert(pi && pi->full && pi->n_extra == 1 && set == (VkDescriptorSet)pi->extra[0]);
+    assert(seen_sets == 3 * 4 && seen_count == 10 * 4);
+    assert(hook_alloc_sets(NULL, &ai, &set) == VK_SUCCESS && pi->n_extra == 1);  // reuses it
+    // reset clears "full" and resets the overflow pool too; destroy frees everything
+    assert(hook_reset_pool(NULL, pool, 0) == VK_SUCCESS && !pi->full && resets == 2);
+    hook_destroy_pool(NULL, pool, NULL);
+    assert(destroys == 2 && !find_pool(pool));
+
+    // pools the game frees sets from individually are never redirected
+    pci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    assert(hook_create_pool(NULL, &pci, NULL, &pool) == VK_SUCCESS && !find_pool(pool));
+    dry_pool = pool; ai.descriptorPool = pool;
+    assert(hook_alloc_sets(NULL, &ai, &set) == VK_ERROR_OUT_OF_POOL_MEMORY);
+
+    setenv("DOOMVK_POOL_SCALE", "16", 1);
+    pci.flags = 0;
+    assert(hook_create_pool(NULL, &pci, NULL, &pool) == VK_SUCCESS && seen_sets == 3 * 16);
+    // the crash fix: real vkGetDeviceProcAddr must be found even if nobody asked GIPA for it
+    assert(load_real() && real_gdpa);
+    {  // frame cap: steady 60 fps schedule, no catch-up burst after a slow frame
+        uint64_t next = 0, iv = 16666666;
+        assert(frame_wait(1000, &next, iv) == 0);
+        assert(frame_wait(1000 + 5000000, &next, iv) == iv - 5000000);
+        assert(frame_wait(1000 + iv * 10, &next, iv) == 0 && next == 1000 + iv * 11);
+    }
+    {  // missing vertex input (location 12) becomes a zero Private variable
+        const uint32_t spv[] = {0x07230203, 0x00010000, 0, 15, 0,
+            (2u << 16) | 17, 1, (3u << 16) | 14, 0, 1,
+            (8u << 16) | 15, 0, 10, 0x6e69616d, 0, 7, 8, 9,
+            (4u << 16) | 71, 7, 30, 0, (4u << 16) | 71, 8, 30, 12, (4u << 16) | 71, 9, 11, 0,
+            (2u << 16) | 19, 1, (3u << 16) | 33, 2, 1, (3u << 16) | 22, 3, 32, (4u << 16) | 23, 4, 3, 4,
+            (4u << 16) | 32, 5, 1, 4, (4u << 16) | 32, 6, 3, 4,
+            (4u << 16) | 59, 5, 7, 1, (4u << 16) | 59, 5, 8, 1, (4u << 16) | 59, 6, 9, 3,
+            (5u << 16) | 54, 1, 10, 0, 2, (2u << 16) | 248, 11,
+            (4u << 16) | 61, 4, 12, 7, (4u << 16) | 61, 4, 13, 8, (5u << 16) | 129, 4, 14, 12, 13,
+            (3u << 16) | 62, 9, 14, (1u << 16) | 253, (1u << 16) | 56};
+        size_t n = sizeof spv / 4, m = 0;
+        assert(spv_is_vertex(spv, n));
+        assert(!spv_zero_missing_inputs(spv, n, 1ull | 1ull << 12, &m));  // nothing missing
+        uint32_t *o = spv_zero_missing_inputs(spv, n, 1ull, &m);
+        assert(o && o[3] == 17 && m == n + 4 + 3 + 1 - 4 - 1);  // +ptr +null +init -decoration -interface id
+        int var8 = 0, ptr = 0, null = 0, deco8 = 0, in_iface = 0;
+        for (size_t k = 5; k < m; k += o[k] >> 16) {
+            uint32_t op = o[k] & 0xffff;
+            if (op == 59 && o[k + 2] == 8) var8 = (o[k] >> 16) == 5 && o[k + 1] == 15 && o[k + 3] == 6 && o[k + 4] == 16;
+            if (op == 32 && o[k + 1] == 15) ptr = o[k + 2] == 6 && o[k + 3] == 4 && !var8;
+            if (op == 46 && o[k + 2] == 16) null = o[k + 1] == 4 && !var8;
+            if (op == 71 && o[k + 1] == 8) deco8 = 1;
+            if (op == 15) for (uint32_t j = 5; j < (o[k] >> 16); j++) in_iface |= o[k + j] == 8;
+        }
+        assert(var8 && ptr && null && !deco8 && !in_iface);
+        free(o);
+    }
+    {   // deferred memory free: free before destroy waits; aliasing counts; colliding keys survive deletes
+        r_freemem = (PFN_vkFreeMemory)fake_free_impl;
+        track_bind(0x1000, (VkDeviceMemory)0x9000), track_bind(0x2000, (VkDeviceMemory)0x9000);
+        h_freemem(NULL, (VkDeviceMemory)0x9000, NULL);
+        assert(fake_freed == 0);
+        track_destroy(NULL, 0x1000); assert(fake_freed == 0);
+        track_destroy(NULL, 0x2000); assert(fake_freed == 0x9000);
+        assert(!kv_get(memrefs, 0x9000, 0) && !kv_get(bound, 0x1000, 0));
+        fake_freed = 0; h_freemem(NULL, (VkDeviceMemory)0x7000, NULL); assert(fake_freed == 0x7000);  // untracked: freed at once
+        uint64_t ks[64]; int nk = 0;  // keys sharing one home slot, delete from the middle, the rest stay findable
+        for (uint64_t k = 8; nk < 64; k += 8) if (kv_h(k) == kv_h(8)) ks[nk++] = k;
+        for (int i = 0; i < nk; i++) kv_get(bound, ks[i], 1)->v = i;
+        for (int i = 0; i < nk; i += 2) kv_del(bound, kv_get(bound, ks[i], 0));
+        for (int i = 0; i < nk; i++) assert((kv_get(bound, ks[i], 0) != NULL) == (i & 1) && (!(i & 1) || kv_get(bound, ks[i], 0)->v == (uint64_t)i));
+        for (int i = 1; i < nk; i += 2) kv_del(bound, kv_get(bound, ks[i], 0));
+        for (uint32_t i = 0; i < KV_CAP; i++) assert(!bound[i].k);
+    }
+    puts("doomvk self-test ok");
+}
+#endif
+
+// MoltenVK settings live in ~/DoomVK/doom.env (KEY=VALUE lines, # comments), which beats
+// the environment so tuning never needs a rebuild; the defaults below fill in what's missing.
+static void load_env_file(void) {
+    char path[1024], line[512];
+    const char *home = getenv("HOME");
+    if (!home) return;
+    const char *file = getenv("DOOMVK_ENV_FILE");  // per-game settings, set by that game's launcher
+    if (file) snprintf(path, sizeof path, "%s", file);
+    else snprintf(path, sizeof path, "%s/DoomVK/doom.env", home);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *eq = strchr(line, '=');
+        if (line[0] == '#' || !eq) continue;
+        *eq = 0;
+        setenv(line, eq + 1, 1);
+        fprintf(stderr, "doomvk: %s=%s\n", line, eq + 1);
+    }
+    fclose(f);
+}
+
+// On abort (e.g. an uncaught C++ exception in MoltenVK), log the native stack, then let Wine's handler run.
+static struct sigaction prev_abrt;
+static void on_abort(int sig, siginfo_t *si, void *uc) {
+    static const char msg[] = "doomvk: abort, native stack:\n";
+    write(2, msg, sizeof msg - 1);
+    void *frames[48];
+    backtrace_symbols_fd(frames, backtrace(frames, 48), 2);
+    if (prev_abrt.sa_flags & SA_SIGINFO) prev_abrt.sa_sigaction(sig, si, uc);
+    else if (prev_abrt.sa_handler != SIG_DFL && prev_abrt.sa_handler != SIG_IGN) prev_abrt.sa_handler(sig);
+    else signal(sig, SIG_DFL), raise(sig);
+}
+
+__attribute__((constructor)) static void doomvk_loaded(void) {
+    struct sigaction sa = {.sa_sigaction = on_abort, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGABRT, &sa, &prev_abrt);
+    load_env_file();
+    setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1", 0);     // idTech shaders use more textures per stage than Metal's 128 slots
+    setenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS", "1", 0);  // encode Metal on the game's worker threads, not MoltenVK's single queue thread
+    fprintf(stderr, "doomvk: shim loaded\n");
+}

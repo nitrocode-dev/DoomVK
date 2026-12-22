@@ -1,0 +1,15 @@
+# Built or downloaded: build.sh makes dist/, clones Vulkan-Headers; MoltenVK 1.4.2 comes from its release page
+dist/
+Vulkan-Headers/
+mvk-1.4.2/
+*.dylib
+selftest
+# Local backups, crash dumps and debug output (not part of the project)
+*.orig
+*.dmp
+*.bmp
+doom.env.prefill2
+GraphicOptions.JSON
+WindowInfo.JSON
+ShaderCache/
+.DS_Store

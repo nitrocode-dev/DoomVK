@@ -1,0 +1,210 @@
+// "Install Game Fixes": open once. Finds CrossOver, the bottle with Steam and the games, installs the DoomVK
+// graphics fixes into ~/Library/Application Support/DoomVK Fixes and makes a Spotlight app per game.
+// Afterwards the installer itself can go in the Trash. `--yes` runs without dialogs (prints instead).
+import AppKit
+
+let fm = FileManager.default
+let home = fm.homeDirectoryForCurrentUser.path
+let support = home + "/Library/Application Support/DoomVK Fixes"
+let res = Bundle.main.resourcePath!
+let headless = CommandLine.arguments.contains("--yes")
+
+struct Game { let key, name, appid, folder, exe: String; let iconCropX: Double }
+let games = [
+  Game(key: "doom", name: "DOOM Eternal", appid: "782330", folder: "DOOMEternal", exe: "DOOMEternalx64vk.exe", iconCropX: 650),
+  Game(key: "detroit", name: "Detroit Become Human", appid: "1222140", folder: "Detroit Become Human",
+       exe: "DetroitBecomeHuman.exe", iconCropX: 1080),
+]
+struct Found { let game: Game; let winExe, macDir: String }
+
+_ = NSApplication.shared
+NSApp.setActivationPolicy(.regular)
+
+@discardableResult func ask(_ title: String, _ text: String, _ buttons: [String] = ["OK"]) -> Bool {
+  if headless { print("\(title)\n\(text)"); return true }
+  let a = NSAlert()
+  a.messageText = title
+  a.informativeText = text
+  buttons.forEach { a.addButton(withTitle: $0) }
+  NSApp.activate(ignoringOtherApps: true)
+  return a.runModal() == .alertFirstButtonReturn
+}
+func fail(_ text: String) -> Never { ask("Can't install the game fixes", text); exit(1) }
+
+@discardableResult func run(_ exe: String, _ args: [String]) -> Int32 {
+  let p = Process()
+  p.executableURL = URL(fileURLWithPath: exe)
+  p.arguments = args
+  p.standardOutput = FileHandle.nullDevice
+  p.standardError = FileHandle.nullDevice
+  do { try p.run() } catch { return -1 }
+  p.waitUntilExit()
+  return p.terminationStatus
+}
+func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+func copy(_ from: String, _ to: String) throws {
+  try? fm.removeItem(atPath: to)
+  try fm.copyItem(atPath: from, toPath: to)
+}
+
+// MARK: find CrossOver, the bottle and the games
+
+guard let cxApp = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.codeweavers.CrossOver") else {
+  fail("CrossOver isn't installed. These fixes work through CrossOver: install it, make a bottle with Steam, "
+    + "install DOOM Eternal or Detroit: Become Human there, then open this installer again.")
+}
+let cx = cxApp.path + "/Contents/SharedSupport/CrossOver"
+let wine = cx + "/bin/wine"
+
+// Steam lists its library folders as Windows paths ("I:\\SteamLibrary"); the bottle's dosdevices map the drive letters.
+func findGames(bottle: String) -> [Found] {
+  let steam = bottle + "/drive_c/Program Files (x86)/Steam"
+  guard let vdf = try? String(contentsOfFile: steam + "/steamapps/libraryfolders.vdf", encoding: .utf8) else { return [] }
+  let pathRx = try! Regex(#""path"\s+"([^"]+)""#)
+  let paths = vdf.matches(of: pathRx).compactMap { $0.output[1].substring }
+    .map { String($0).replacingOccurrences(of: "\\\\", with: "\\") }
+  var found: [Found] = []
+  for win in paths where win.count >= 2 && win.dropFirst().first == ":" {
+    let drive = URL(fileURLWithPath: bottle + "/dosdevices/" + win.prefix(2).lowercased()).resolvingSymlinksInPath().path
+    let mac = drive + win.dropFirst(2).replacingOccurrences(of: "\\", with: "/")
+    for g in games where !found.contains(where: { $0.game.key == g.key }) {
+      let dir = mac + "/steamapps/common/" + g.folder
+      if fm.fileExists(atPath: dir + "/" + g.exe) {
+        found.append(Found(game: g, winExe: win + "\\steamapps\\common\\" + g.folder + "\\" + g.exe, macDir: dir))
+      }
+    }
+  }
+  return found
+}
+let bottlesDir = home + "/Library/Application Support/CrossOver/Bottles"
+let bottles = ((try? fm.contentsOfDirectory(atPath: bottlesDir)) ?? []).sorted()
+  .map { (name: $0, found: findGames(bottle: bottlesDir + "/" + $0)) }
+  .filter { !$0.found.isEmpty }
+guard let best = bottles.max(by: { $0.found.count < $1.found.count }) else {
+  fail("No CrossOver bottle with DOOM Eternal or Detroit: Become Human installed through Steam was found.")
+}
+let bottle = best.name, bottlePath = bottlesDir + "/" + bottle, found = best.found
+
+let list = found.map { "• " + $0.game.name }.joined(separator: "\n")
+guard ask("Install the game fixes?", "Found in the CrossOver bottle \"\(bottle)\":\n\(list)\n\n"
+  + "This installs the graphics fixes and a Spotlight app for each game. Your games and saves are not changed, "
+  + "except Detroit's graphics settings, which are set for a steady 60 fps.", ["Install", "Cancel"]) else { exit(0) }
+
+// MARK: install the shim, settings and launcher
+
+do {
+  for d in ["", "/mvk", "/cx"] { try fm.createDirectory(atPath: support + d, withIntermediateDirectories: true) }
+  for f in ["play.zsh", "doom.env", "detroit.env"] { try copy(res + "/" + f, support + "/" + f) }
+  // One shim build serves both MoltenVKs: it loads whichever libMoltenVK.dylib sits next to it.
+  try copy(res + "/libDoomVK.dylib", support + "/mvk/libDoomVK.dylib")
+  try copy(res + "/libMoltenVK.dylib", support + "/mvk/libMoltenVK.dylib")
+  try copy(res + "/libDoomVK.dylib", support + "/cx/libDoomVK.dylib")
+  try copy(cx + "/lib64/libMoltenVK.dylib", support + "/cx/libMoltenVK.dylib")
+  let screen = NSScreen.main?.frame.size ?? CGSize(width: 1728, height: 1117)
+  let exe = { (k: String) in found.first { $0.game.key == k }.map { $0.winExe } ?? "" }
+  let config = """
+    # Written by Install Game Fixes; open the installer again to redo it.
+    CX=\(shellQuote(wine))
+    BOTTLE=\(shellQuote(bottle))
+    DOOM_EXE=\(shellQuote(exe("doom")))
+    DETROIT_EXE=\(shellQuote(exe("detroit")))
+    DETROIT_DIR=\(shellQuote(found.first { $0.game.key == "detroit" }?.macDir ?? ""))
+    SCREEN_W=\(Int(screen.width))
+    SCREEN_H=\(Int(screen.height))
+
+    """
+  try config.write(toFile: support + "/config.sh", atomically: true, encoding: .utf8)
+} catch {
+  fail("Copying the fixes failed: \(error.localizedDescription)")
+}
+
+// Started outside Steam, the games need their Steam app id next to the exe.
+for f in found where !fm.fileExists(atPath: f.macDir + "/steam_appid.txt") {
+  try? f.game.appid.write(toFile: f.macDir + "/steam_appid.txt", atomically: true, encoding: .utf8)
+}
+// Retina mode off: the game window then fills the screen at the screen's own size (the tuned Detroit settings assume it).
+let userReg = (try? String(contentsOfFile: bottlePath + "/user.reg", encoding: .utf8)) ?? ""
+if !userReg.contains("\"RetinaMode\"=\"n\"") {
+  run(wine, ["--bottle", bottle, "reg", "add", "HKCU\\Software\\Wine\\Mac Driver", "/v", "RetinaMode", "/d", "n", "/f"])
+}
+
+// MARK: the Spotlight apps
+
+// A 1024px icon: a square crop of Steam's wide art in macOS's rounded-square shape, the game's logo on a dark fade.
+// (Full-bleed square icons get put in a grey frame by macOS 26.)
+func makeIcon(_ g: Game, to icns: String) {
+  let art = bottlePath + "/drive_c/Program Files (x86)/Steam/appcache/librarycache/" + g.appid
+  func load(_ p: String) -> CGImage? {
+    NSImage(contentsOfFile: p)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+  }
+  guard let hero = load(art + "/library_hero.jpg"), let logo = load(art + "/logo.png") else { return }
+  let side = Double(hero.height)
+  guard let crop = hero.cropping(to: CGRect(x: min(g.iconCropX, Double(hero.width) - side), y: 0, width: side, height: side))
+  else { return }
+  let cs = CGColorSpaceCreateDeviceRGB()
+  guard let ctx = CGContext(data: nil, width: 1024, height: 1024, bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+  ctx.interpolationQuality = .high
+  let box = CGRect(x: 100, y: 100, width: 824, height: 824)  // Apple's icon grid: 824px shape, 185px corners
+  ctx.addPath(CGPath(roundedRect: box, cornerWidth: 185, cornerHeight: 185, transform: nil))
+  ctx.clip()
+  ctx.draw(crop, in: box)
+  let fade = CGGradient(colorsSpace: cs, colors: [CGColor(gray: 0, alpha: 0.85), CGColor(gray: 0, alpha: 0)] as CFArray,
+                        locations: [0, 1])!
+  ctx.drawLinearGradient(fade, start: CGPoint(x: 0, y: 100), end: CGPoint(x: 0, y: 520), options: [])
+  let w = 700.0, h = w * Double(logo.height) / Double(logo.width)
+  ctx.draw(logo, in: CGRect(x: 512 - w / 2, y: 120, width: w, height: h))
+  guard let img = ctx.makeImage(), let png = NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])
+  else { return }
+  let set = NSTemporaryDirectory() + "doomvk-\(g.key).iconset"
+  try? fm.removeItem(atPath: set)
+  try? fm.createDirectory(atPath: set, withIntermediateDirectories: true)
+  let big = set + "/icon_512x512@2x.png"
+  try? png.write(to: URL(fileURLWithPath: big))
+  for s in [16, 32, 128, 256, 512] {
+    run("/usr/bin/sips", ["-z", "\(s)", "\(s)", big, "--out", set + "/icon_\(s)x\(s).png"])
+    if s < 512 { run("/usr/bin/sips", ["-z", "\(2 * s)", "\(2 * s)", big, "--out", set + "/icon_\(s)x\(s)@2x.png"]) }
+  }
+  run("/usr/bin/iconutil", ["-c", "icns", set, "-o", icns])
+  try? fm.removeItem(atPath: set)
+}
+
+var made: [String] = []
+for f in found {
+  let g = f.game, app = home + "/Applications/\(g.name).app", c = app + "/Contents"
+  do {
+    try? fm.removeItem(atPath: app)
+    try fm.createDirectory(atPath: c + "/MacOS", withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: c + "/Resources", withIntermediateDirectories: true)
+    try fm.copyItem(atPath: res + "/stub", toPath: c + "/MacOS/launch")
+    try "exec /bin/zsh \(shellQuote(support + "/play.zsh")) \(g.key)\n"
+      .write(toFile: c + "/Resources/run", atomically: true, encoding: .utf8)
+    makeIcon(g, to: c + "/Resources/icon.icns")
+    let plist: [String: Any] = [
+      "CFBundleName": g.name, "CFBundleDisplayName": g.name, "CFBundleIdentifier": "local.doomvk.\(g.key)",
+      "CFBundleExecutable": "launch", "CFBundleIconFile": "icon", "CFBundlePackageType": "APPL",
+      "CFBundleShortVersionString": "1.0", "LSApplicationCategoryType": "public.app-category.games",
+      "LSUIElement": true,  // no Dock icon of its own: the game has one
+      // Wine games ask for these; without the texts macOS kills the game instead of asking.
+      "NSMicrophoneUsageDescription": "The game (through Wine) is asking for the microphone, e.g. for voice chat.",
+      "NSCameraUsageDescription": "The game (through Wine) is asking for the camera.",
+      "NSAppleEventsUsageDescription": "Presses OK on the game's \"graphics card not supported\" box.",
+    ]
+    try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+      .write(to: URL(fileURLWithPath: c + "/Info.plist"))
+    run("/usr/bin/codesign", ["-s", "-", "--force", app])
+    run("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+        ["-f", app])
+    made.append(g.name)
+  } catch {
+    fail("Making the \(g.name) app failed: \(error.localizedDescription)")
+  }
+}
+
+var done = "Open " + made.joined(separator: " or ") + " from Spotlight or the Apps view. The game window may open behind "
+  + "other windows: click it in the Dock.\n\nYou can now move this installer to the Trash."
+if made.contains("Detroit Become Human") {
+  done += "\n\nDetroit: the first time, macOS asks to let it control System Events and for Accessibility. Allow both, "
+    + "and it presses OK on the \"graphics card not supported\" box for you."
+}
+ask("Game fixes installed", done)

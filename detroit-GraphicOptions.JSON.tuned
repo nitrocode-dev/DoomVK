@@ -1,0 +1,33 @@
+{
+    "GRAPHIC_OPTIONS": {
+        "VIDEO_OPTIONS": {
+            "FULLSCREEN_RESOLUTION_WIDTH": 1728,
+            "FULLSCREEN_RESOLUTION_HEIGHT": 1117,
+            "RESOLUTION_SCALING": 1.0,
+            "FRAME_RATE_LIMIT": 1,
+            "VSYNC": true,
+            "BRIGHTNESS": 0.0,
+            "HDR": true,
+            "CASSHARPEN": true
+        },
+        "ADVANCED_OPTIONS": {
+            "TEXTURE_QUALITY": 3,
+            "TEXTURE_FILTERING": 3,
+            "SHADOW_QUALITY": 1,
+            "MODEL_QUALITY": 3,
+            "MOTION_BLUR": 1,
+            "VOLUMETRIC_LIGHTING": 1,
+            "SCREEN_SPACE_REFLECTION": 1,
+            "SUB_SURFACE_SCATTERING": 1,
+            "DEPTH_OF_FIELD": 1,
+            "AMBIENT_OCCLUSION": 1,
+            "BLOOM": 1
+        },
+        "GPU_INFO": {
+            "Name": "Apple M3 Pro",
+            "Driver": "1.4.2",
+            "Benchmark Score": 1086.1220703125,
+            "Benchmark Timing": 1.6572723388671876
+        }
+    }
+}

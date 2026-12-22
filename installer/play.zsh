@@ -1,0 +1,91 @@
+#!/bin/zsh
+# Starts a game in the CrossOver bottle with the DoomVK graphics fixes. Usage: play.zsh doom|detroit
+# Installed by "Install Game Fixes.app" into ~/Library/Application Support/DoomVK Fixes, next to config.sh.
+# The game's log (~/Library/Logs/<game>.log) gets "doomvk: NN fps" every 5 s and any fatal error.
+HERE="${0:A:h}"
+source "$HERE/config.sh"  # CX, BOTTLE, DOOM_EXE, DETROIT_EXE, DETROIT_DIR, SCREEN_W, SCREEN_H
+GAME=$1
+
+case $GAME in
+  doom)  # skips the idTech launcher (it hangs under Wine); windowed, because fullscreen is a white window
+    EXE=$DOOM_EXE; ARGS=(+com_skipIntroVideo 1 +r_fullscreen 0); LOG=~/Library/Logs/doom-eternal.log; QUICK=75 ;;
+  detroit)
+    EXE=$DETROIT_EXE; ARGS=(); LOG=~/Library/Logs/detroit.log; QUICK=20
+    cd "$DETROIT_DIR" || exit 1 ;;  # Detroit opens its data (BigFile_PC.*) relative to the current folder
+  *) echo "usage: play.zsh doom|detroit"; exit 1 ;;
+esac
+
+detroit_fixes() {
+  local g="$DETROIT_DIR/GraphicOptions.JSON" c="$DETROIT_DIR/ShaderCache"
+  # Until its first-run setup is finished, the game resets itself to auto-detected settings
+  # (30 fps cap, double resolution, Ultra). Put back the settings that hold a steady 60.
+  if [[ -f $g ]] && grep -q '"FRAME_RATE_LIMIT": 0' "$g"; then
+    sed -i '' -E \
+      -e "s/(\"FULLSCREEN_RESOLUTION_WIDTH\": )[0-9]+/\1$SCREEN_W/" \
+      -e "s/(\"FULLSCREEN_RESOLUTION_HEIGHT\": )[0-9]+/\1$SCREEN_H/" \
+      -e 's/("RESOLUTION_SCALING": )[0-9.]+/\11.0/' \
+      -e 's/("FRAME_RATE_LIMIT": )0/\11/' \
+      -e 's/("(SHADOW_QUALITY|MOTION_BLUR|VOLUMETRIC_LIGHTING|SCREEN_SPACE_REFLECTION)": )[0-9]+/\11/' "$g"
+  fi
+  # With neither a cache file nor this marker the game spins on a black screen; the marker makes it rebuild.
+  [[ -d $c && ! -e $c/VkPipelineCache.bin && ! -e $c/CorruptedCache ]] && touch "$c/CorruptedCache"
+}
+
+# Presses OK once on Detroit's "graphics card not officially supported" box (the game's only small window).
+# Return is sent only if the game is still the front app at that moment, so it can't land in another app.
+press_ok() {
+  for i in {1..90}; do
+    sleep 2
+    for P in $(pgrep -f 'DetroitBecomeHuman.exe'); do
+      r=$(osascript - "$P" 2>/dev/null <<'EOF'
+on run argv
+  tell application "System Events"
+    set p to first process whose unix id is ((item 1 of argv) as integer)
+    repeat with w in windows of p
+      set {ww, hh} to size of w
+      if ww < 1000 and hh < 500 then
+        set frontmost of p to true
+        delay 0.5
+        if frontmost of p then key code 36
+        return "tried"
+      end if
+    end repeat
+  end tell
+end run
+EOF
+)
+      [[ $r == tried ]] && return
+    done
+  done
+}
+
+run_game() {  # $1 = mvk (MoltenVK 1.4.2, about 3x faster) or cx (CrossOver's own MoltenVK, the fallback)
+  [[ $GAME == detroit ]] && press_ok &!
+  # Paths go in the plain environment: CrossOver splits --env at spaces ("Application Support").
+  CX_LIBVULKAN="$HERE/$1/libDoomVK.dylib" DOOMVK_ENV_FILE="$HERE/$GAME.env" \
+    "$CX" --bottle "$BOTTLE" --wait --debugmsg -all,warn+seh --env "CX_GRAPHICS_BACKEND=wined3d" \
+    "$EXE" $ARGS >> "$LOG" 2>&1
+}
+
+play() {
+  echo "=== $(date) ===" > "$LOG"
+  local start=$SECONDS
+  run_game mvk
+  if (( SECONDS - start < QUICK )); then  # died during startup (not a later crash): retry once on CrossOver's MoltenVK
+    echo "game exited after $((SECONDS - start))s, retrying with CrossOver's MoltenVK" >> "$LOG"
+    sleep 5
+    run_game cx
+  fi
+}
+
+[[ $GAME == detroit ]] && detroit_fixes
+if ! pgrep -qf 'Steam\\steam.exe'; then
+  "$CX" --bottle "$BOTTLE" 'C:\Program Files (x86)\Steam\steam.exe' >/dev/null 2>&1 &!
+  echo "Starting Steam..."
+fi
+# The games need a logged-in Steam; its web helper appears once the client is up.
+for i in {1..90}; do pgrep -qf steamwebhelper && break; sleep 1; done
+sleep 5
+# From an app, stay in the foreground: macOS lets the OK press through only while the app that asked is running.
+if [[ -n $DOOMVK_APP ]]; then play; else play &!; fi
+echo "Starting (the game window may open behind others). You can close this window."
