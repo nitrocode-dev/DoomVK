@@ -8,15 +8,17 @@ MVK=mvk-1.4.2  # upstream MoltenVK 1.4.2: libMoltenVK.dylib from github.com/Khro
 [[ -d Vulkan-Headers ]] || git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers
 # The shim finds MoltenVK through @rpath = its own folder, so it works next to either MoltenVK.
 FLAGS=(-arch x86_64 -Wall -IVulkan-Headers/include -DREAL_MVK='"@rpath/libMoltenVK.dylib"')
+# metalfx.m: MetalFX upscaling (DOOMVK_METALFX=1)
+MFX=(metalfx.m -fobjc-arc -framework Metal -framework MetalFX -framework QuartzCore -framework AppKit -framework Foundation)
 
-clang $FLAGS -DDOOMVK_TEST doomvk.c -o selftest -Wl,-rpath,"$PWD/$MVK"
+clang $FLAGS -DDOOMVK_TEST doomvk.c $MFX -o selftest -Wl,-rpath,"$PWD/$MVK"
 arch -x86_64 ./selftest | tail -1 && rm selftest
 
 APP="dist/Install Game Fixes.app"
 R="$APP/Contents/Resources"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$R"
-clang $FLAGS -O2 -dynamiclib doomvk.c -o "$R/libDoomVK.dylib" -install_name @rpath/libDoomVK.dylib \
+clang $FLAGS -O2 -dynamiclib doomvk.c $MFX -o "$R/libDoomVK.dylib" -install_name @rpath/libDoomVK.dylib \
   -Wl,-reexport_library,"$MVK/libMoltenVK.dylib" -Wl,-rpath,@loader_path
 cp "$MVK/libMoltenVK.dylib" installer/play.zsh doom.env detroit.env "$R/"
 clang -O2 -Wall -arch arm64 -arch x86_64 installer/stub.c -o "$R/stub"

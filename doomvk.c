@@ -4,6 +4,8 @@
 //  2. drop requested core features MoltenVK lacks (geometryShader, wideLines,
 //     shaderCullDistance...) instead of failing vkCreateDevice
 // Everything else is re-exported untouched from the real libMoltenVK.
+#define VK_USE_PLATFORM_METAL_EXT 1
+#define VK_USE_PLATFORM_MACOS_MVK 1
 #include <vulkan/vulkan.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -23,6 +25,9 @@ static PFN_vkGetInstanceProcAddr real_gipa;
 static PFN_vkGetPhysicalDeviceProperties2 real_props2, real_props2khr;
 static PFN_vkGetPhysicalDeviceFeatures real_features;
 static PFN_vkCreateDevice real_create_device;
+static int mfx_on(void);  // MetalFX upscaling, further down
+static int mfx_prepare_device(VkPhysicalDevice pd, VkDeviceCreateInfo *copy, const char **exts, VkPhysicalDeviceTimelineSemaphoreFeatures *tl);
+static VkDevice mfx_dev;
 
 static void fix_stages(VkPhysicalDeviceProperties2 *p) {
     for (VkBaseOutStructure *s = (VkBaseOutStructure *)p->pNext; s; s = s->pNext) {
@@ -102,7 +107,12 @@ static VkResult VKAPI_CALL hook_create_device(VkPhysicalDevice pd, const VkDevic
     for (VkBaseOutStructure *s = (VkBaseOutStructure *)ci->pNext; s; s = s->pNext)
         if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
             mask_features(&((VkPhysicalDeviceFeatures2 *)s)->features, &sup);
-    return real_create_device(pd, &copy, a, dev);
+    const char *exts[256]; VkPhysicalDeviceTimelineSemaphoreFeatures tl;
+    int mfx = mfx_on() && mfx_prepare_device(pd, &copy, exts, &tl);
+    VkResult r = real_create_device(pd, &copy, a, dev);
+    if (mfx && r == VK_SUCCESS) mfx_dev = *dev;
+    else if (mfx_on()) fprintf(stderr, "doomvk: metalfx off: device without VK_EXT_metal_objects (%d)\n", r);
+    return r;
 }
 
 
@@ -458,6 +468,348 @@ static uint64_t frame_wait(uint64_t now, uint64_t *next, uint64_t interval) {
     return wait;
 }
 
+// ---- MetalFX upscaling (DOOMVK_METALFX=1) ----
+// The game gets stand-in swapchain images at its own size; each presented frame is upscaled by MTLFXSpatialScaler
+// (metalfx.m) into a private image and copied into a real swapchain image of output size. Ordering runs through one
+// timeline semaphore exported as an MTLSharedEvent, per frame n: 3n+1 game frame done, 3n+2 upscaled, 3n+3 copied.
+// The game's swapchain handle is the real one, so recreation (oldSwapchain) and destroy need no translation.
+void *mfx_create(void *dev, void *const *src, uint32_t n, void *dst, uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h);
+int mfx_encode(void *ctx, uint32_t slot, void *event, uint64_t wait, uint64_t signal);
+void mfx_destroy(void *ctx);
+double mfx_layer_scale(void *layer_or_view, double scale);
+
+static int mfx_on(void) { static int on = -1; if (on < 0) { const char *v = getenv("DOOMVK_METALFX"); on = v && atoi(v); } return on; }
+static double mfx_out(void) { const char *v = getenv("DOOMVK_METALFX_OUT"); double s = v ? atof(v) : 2.0; return s < 1 ? 1 : s > 3 ? 3 : s; }
+
+#define MFX_RING 4
+typedef struct {
+    VkSwapchainKHR sc;  // real swapchain, also the game's handle
+    VkSurfaceKHR surface;
+    uint32_t n, nreal, next;
+    VkImage img[8], real[8], up;
+    VkDeviceMemory mem[8], upmem;
+    uint64_t slot_val[8];
+    VkExtent2D in, out, rext;
+    VkCommandPool pool;
+    struct { VkCommandBuffer cb; VkSemaphore acq, pres; uint64_t done; } ring[MFX_RING];
+    void *mfx;
+} VSwap;
+static VSwap *vswaps[8];
+static VkDevice mfx_dev;
+static VkQueue mfx_queue;           // the game's (first) queue, for our submits
+static VkSemaphore mfx_tl;          // timeline semaphore = MTLSharedEvent
+static void *mfx_event, *mfx_mtldev;
+static uint64_t mfx_frame, mfx_frames;
+static struct { VkSurfaceKHR s; void *layer; double scale; } mfx_surfaces[8];
+#define MD(name) ((PFN_##name)real_gdpa(mfx_dev, #name))
+
+static int mfx_wait(uint64_t value) {  // CPU wait until the timeline reaches value
+    static PFN_vkWaitSemaphores w;
+    if (!w) w = MD(vkWaitSemaphores);
+    if (!w) w = (PFN_vkWaitSemaphores)real_gdpa(mfx_dev, "vkWaitSemaphoresKHR");
+    VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &mfx_tl, &value};
+    return w && value ? w(mfx_dev, &wi, 2000000000ull) == VK_SUCCESS : 1;
+}
+static VSwap *vswap_find(VkSwapchainKHR sc) { for (int i = 0; i < 8; i++) if (vswaps[i] && vswaps[i]->sc == sc) return vswaps[i]; return NULL; }
+static double surface_scale(VkSurfaceKHR s) { for (int i = 0; i < 8; i++) if (mfx_surfaces[i].s == s && s) return mfx_surfaces[i].scale; return 1; }
+
+static PFN_vkCreateMetalSurfaceEXT r_metalsurf;
+static VkResult VKAPI_CALL h_metalsurf(VkInstance in, const VkMetalSurfaceCreateInfoEXT *ci, const VkAllocationCallbacks *a, VkSurfaceKHR *s) {
+    VkResult r = r_metalsurf(in, ci, a, s);
+    for (int i = 0; r == VK_SUCCESS && i < 8; i++) if (!mfx_surfaces[i].s) { mfx_surfaces[i].s = *s, mfx_surfaces[i].layer = (void *)ci->pLayer, mfx_surfaces[i].scale = 1; break; }
+    return r;
+}
+static PFN_vkCreateMacOSSurfaceMVK r_macsurf;
+static VkResult VKAPI_CALL h_macsurf(VkInstance in, const VkMacOSSurfaceCreateInfoMVK *ci, const VkAllocationCallbacks *a, VkSurfaceKHR *s) {
+    VkResult r = r_macsurf(in, ci, a, s);
+    for (int i = 0; r == VK_SUCCESS && i < 8; i++) if (!mfx_surfaces[i].s) { mfx_surfaces[i].s = *s, mfx_surfaces[i].layer = (void *)ci->pView, mfx_surfaces[i].scale = 1; break; }
+    return r;
+}
+// The game must keep seeing the window's own size, not the upscaled drawable size.
+static PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR r_caps;
+static void unscale_caps(VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c) {
+    double k = surface_scale(s);
+    if (k != 1 && c->currentExtent.width != 0xFFFFFFFF)
+        c->currentExtent.width = (uint32_t)(c->currentExtent.width / k + 0.5), c->currentExtent.height = (uint32_t)(c->currentExtent.height / k + 0.5);
+}
+static VkResult VKAPI_CALL h_caps(VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c) {
+    VkResult r = r_caps(pd, s, c);
+    if (r == VK_SUCCESS) unscale_caps(s, c);
+    return r;
+}
+static PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR r_caps2;
+static VkResult VKAPI_CALL h_caps2(VkPhysicalDevice pd, const VkPhysicalDeviceSurfaceInfo2KHR *si, VkSurfaceCapabilities2KHR *c) {
+    VkResult r = r_caps2(pd, si, c);
+    if (r == VK_SUCCESS) unscale_caps(si->surface, &c->surfaceCapabilities);
+    return r;
+}
+
+static PFN_vkGetDeviceQueue r_getq;
+static void VKAPI_CALL h_getq(VkDevice d, uint32_t fam, uint32_t idx, VkQueue *q) {
+    r_getq(d, fam, idx, q);
+    if (!mfx_queue && fam == 0) mfx_queue = *q;
+}
+static PFN_vkGetDeviceQueue2 r_getq2;
+static void VKAPI_CALL h_getq2(VkDevice d, const VkDeviceQueueInfo2 *qi, VkQueue *q) {
+    r_getq2(d, qi, q);
+    if (!mfx_queue && qi->queueFamilyIndex == 0) mfx_queue = *q;
+}
+
+// Adds VK_EXT_metal_objects and the timeline semaphore feature to the device the game creates.
+static int mfx_prepare_device(VkPhysicalDevice pd, VkDeviceCreateInfo *copy, const char **exts, VkPhysicalDeviceTimelineSemaphoreFeatures *tl) {
+    uint32_t n = 0;
+    PFN_vkEnumerateDeviceExtensionProperties en = (PFN_vkEnumerateDeviceExtensionProperties)dlsym(dlopen(REAL_MVK, RTLD_NOLOAD | RTLD_LAZY), "vkEnumerateDeviceExtensionProperties");
+    if (!en || en(pd, NULL, &n, NULL) || !n) return 0;
+    VkExtensionProperties *ep = calloc(n, sizeof *ep);
+    en(pd, NULL, &n, ep);
+    int have = 0;
+    for (uint32_t i = 0; i < n; i++) have |= !strcmp(ep[i].extensionName, VK_EXT_METAL_OBJECTS_EXTENSION_NAME);
+    free(ep);
+    if (!have || copy->enabledExtensionCount > 254) return 0;
+    int already = 0;
+    for (uint32_t i = 0; i < copy->enabledExtensionCount; i++) {
+        exts[i] = copy->ppEnabledExtensionNames[i];
+        already |= !strcmp(exts[i], VK_EXT_METAL_OBJECTS_EXTENSION_NAME);
+    }
+    if (!already) exts[copy->enabledExtensionCount++] = VK_EXT_METAL_OBJECTS_EXTENSION_NAME;
+    // A Vulkan 1.1 device has no core vkWaitSemaphores: the KHR extension provides it.
+    int tlext = 0;
+    for (uint32_t i = 0; i < copy->enabledExtensionCount; i++) tlext |= !strcmp(exts[i], VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+    if (!tlext) exts[copy->enabledExtensionCount++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
+    copy->ppEnabledExtensionNames = exts;
+    int done = 0;
+    for (VkBaseOutStructure *s = (VkBaseOutStructure *)copy->pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) ((VkPhysicalDeviceVulkan12Features *)s)->timelineSemaphore = VK_TRUE, done = 1;
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) ((VkPhysicalDeviceTimelineSemaphoreFeatures *)s)->timelineSemaphore = VK_TRUE, done = 1;
+    }
+    if (!done) *tl = (VkPhysicalDeviceTimelineSemaphoreFeatures){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, (void *)copy->pNext, VK_TRUE}, copy->pNext = tl;
+    return 1;
+}
+
+static int mfx_device_objects(void) {  // the MTLDevice and the shared-event timeline, once
+    if (mfx_tl) return 1;
+    VkExportMetalDeviceInfoEXT di = {VK_STRUCTURE_TYPE_EXPORT_METAL_DEVICE_INFO_EXT};
+    VkExportMetalObjectsInfoEXT oi = {VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT, &di};
+    MD(vkExportMetalObjectsEXT)(mfx_dev, &oi);
+    if (!(mfx_mtldev = di.mtlDevice)) return 0;
+    VkExportMetalObjectCreateInfoEXT ex = {VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT, NULL, VK_EXPORT_METAL_OBJECT_TYPE_METAL_SHARED_EVENT_BIT_EXT};
+    VkSemaphoreTypeCreateInfo ty = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, &ex, VK_SEMAPHORE_TYPE_TIMELINE, 0};
+    VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ty};
+    VkSemaphore s;
+    if (MD(vkCreateSemaphore)(mfx_dev, &sci, NULL, &s)) return 0;
+    VkExportMetalSharedEventInfoEXT ei = {VK_STRUCTURE_TYPE_EXPORT_METAL_SHARED_EVENT_INFO_EXT, NULL, s};
+    oi.pNext = &ei;
+    MD(vkExportMetalObjectsEXT)(mfx_dev, &oi);
+    if (!(mfx_event = ei.mtlSharedEvent)) { MD(vkDestroySemaphore)(mfx_dev, s, NULL); return 0; }
+    mfx_tl = s;
+    return 1;
+}
+
+static int mfx_image(VkFormat f, VkExtent2D e, VkImageUsageFlags u, VkImage *img, VkDeviceMemory *mem, void **tex) {
+    VkExportMetalObjectCreateInfoEXT ex = {VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT, NULL, VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT};
+    VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ex, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, VK_IMAGE_TYPE_2D, f,
+                             {e.width, e.height, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, u};
+    if (MD(vkCreateImage)(mfx_dev, &ici, NULL, img)) return 0;
+    VkMemoryRequirements mr;
+    MD(vkGetImageMemoryRequirements)(mfx_dev, *img, &mr);
+    VkPhysicalDeviceMemoryProperties mp;
+    ((PFN_vkGetPhysicalDeviceMemoryProperties)dlsym(dlopen(REAL_MVK, RTLD_NOLOAD | RTLD_LAZY), "vkGetPhysicalDeviceMemoryProperties"))(probe_pd, &mp);
+    uint32_t t = mp.memoryTypeCount;  // device-local and not host-visible, so the texture is Private (MetalFX output needs that)
+    for (uint32_t i = 0; i < mp.memoryTypeCount && t == mp.memoryTypeCount; i++)
+        if ((mr.memoryTypeBits >> i & 1) && (mp.memoryTypes[i].propertyFlags & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) t = i;
+    for (uint32_t i = 0; i < mp.memoryTypeCount && t == mp.memoryTypeCount; i++)
+        if ((mr.memoryTypeBits >> i & 1) && (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) t = i;
+    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, t};
+    if (t == mp.memoryTypeCount || MD(vkAllocateMemory)(mfx_dev, &mai, NULL, mem)) { MD(vkDestroyImage)(mfx_dev, *img, NULL); return 0; }
+    MD(vkBindImageMemory)(mfx_dev, *img, *mem, 0);
+    VkExportMetalTextureInfoEXT ti = {VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT, NULL, *img, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_ASPECT_PLANE_0_BIT};
+    VkExportMetalObjectsInfoEXT oi = {VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT, &ti};
+    MD(vkExportMetalObjectsEXT)(mfx_dev, &oi);
+    *tex = ti.mtlTexture;
+    return *tex != NULL;
+}
+
+static void vswap_free(VSwap *v) {
+    if (mfx_tl) {  // wait for our last frame on it
+        uint64_t last = 0;
+        for (int r = 0; r < MFX_RING; r++) if (v->ring[r].done > last) last = v->ring[r].done;
+        mfx_wait(last);
+    }
+    mfx_destroy(v->mfx);
+    for (uint32_t i = 0; i < v->n; i++) if (v->img[i]) MD(vkDestroyImage)(mfx_dev, v->img[i], NULL), MD(vkFreeMemory)(mfx_dev, v->mem[i], NULL);
+    if (v->up) MD(vkDestroyImage)(mfx_dev, v->up, NULL), MD(vkFreeMemory)(mfx_dev, v->upmem, NULL);
+    for (int r = 0; r < MFX_RING; r++) {
+        if (v->ring[r].acq) MD(vkDestroySemaphore)(mfx_dev, v->ring[r].acq, NULL);
+        if (v->ring[r].pres) MD(vkDestroySemaphore)(mfx_dev, v->ring[r].pres, NULL);
+    }
+    if (v->pool) MD(vkDestroyCommandPool)(mfx_dev, v->pool, NULL);
+    free(v);
+}
+
+// Called with the real swapchain just created at output size; returns 0 (and cleans up) if anything is missing.
+static int vswap_make(VkDevice d, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR sc, VkExtent2D rext) {
+    VSwap *v = calloc(1, sizeof *v);
+    const char *why = NULL;
+    v->sc = sc, v->surface = ci->surface, v->in = ci->imageExtent, v->rext = rext;
+    // MTLFXSpatialScaler goes up to 3x; a blit covers the rest
+    v->out.width = rext.width < ci->imageExtent.width * 3 ? rext.width : ci->imageExtent.width * 3;
+    v->out.height = rext.height < ci->imageExtent.height * 3 ? rext.height : ci->imageExtent.height * 3;
+    v->n = ci->minImageCount < 3 ? 3 : ci->minImageCount > 8 ? 8 : ci->minImageCount;
+    void *tex[8], *uptex = NULL;
+    if (!mfx_device_objects()) why = "no Metal device or shared event (VK_EXT_metal_objects)";
+    if (!mfx_queue) MD(vkGetDeviceQueue)(d, 0, 0, &mfx_queue);
+    for (uint32_t i = 0; !why && i < v->n; i++)
+        if (!mfx_image(ci->imageFormat, v->in, ci->imageUsage | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &v->img[i], &v->mem[i], &tex[i]))
+            why = "stand-in image";
+    if (!why && !mfx_image(ci->imageFormat, v->out, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &v->up, &v->upmem, &uptex))
+        why = "upscaled image";
+    if (!why) {
+        v->nreal = 8;
+        if (MD(vkGetSwapchainImagesKHR)(d, sc, &v->nreal, v->real) < 0 || !v->nreal) why = "real swapchain images";
+    }
+    if (!why) {
+        VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0};
+        if (MD(vkCreateCommandPool)(d, &pci, NULL, &v->pool)) why = "command pool";
+        for (int r = 0; !why && r < MFX_RING; r++) {
+            VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, v->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+            VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+            if (MD(vkAllocateCommandBuffers)(d, &ai, &v->ring[r].cb) || MD(vkCreateSemaphore)(d, &sci, NULL, &v->ring[r].acq) ||
+                MD(vkCreateSemaphore)(d, &sci, NULL, &v->ring[r].pres)) why = "command buffers";
+        }
+    }
+    if (!why && !(v->mfx = mfx_create(mfx_mtldev, tex, v->n, uptex, v->in.width, v->in.height, v->out.width, v->out.height))) why = "scaler";
+    int slot = -1;
+    for (int i = 0; !why && i < 8 && slot < 0; i++) if (!vswaps[i]) slot = i;
+    if (!why && slot < 0) why = "too many swapchains";
+    if (why) { fprintf(stderr, "doomvk: metalfx off: %s\n", why); vswap_free(v); return 0; }
+    vswaps[slot] = v;
+    fprintf(stderr, "doomvk: metalfx %ux%u -> %ux%u (swapchain %ux%u, %u stand-in images)\n", v->in.width, v->in.height,
+            v->out.width, v->out.height, rext.width, rext.height, v->n);
+    return 1;
+}
+
+// Real swapchain at output size for a stand-in one; *sc is the game's handle. 0: not done, use the normal path.
+static int mfx_create_swapchain(VkDevice d, VkSwapchainCreateInfoKHR *copy, const VkAllocationCallbacks *a, VkSwapchainKHR *sc, VkResult *res) {
+    if (!mfx_on() || mfx_dev != d || (copy->imageFormat != VK_FORMAT_B8G8R8A8_UNORM && copy->imageFormat != VK_FORMAT_B8G8R8A8_SRGB) ||
+        copy->imageExtent.width < 256 || copy->imageExtent.height < 256) return 0;
+    void *layer = NULL; int si = -1;
+    for (int i = 0; i < 8; i++) if (mfx_surfaces[i].s == copy->surface && copy->surface) si = i, layer = mfx_surfaces[i].layer;
+    double k = mfx_out();
+    if (si < 0 || !layer || !mfx_layer_scale(layer, 0)) { fprintf(stderr, "doomvk: metalfx off: unknown surface layer\n"); return 0; }
+    // A drawable bigger than the layer's own size: raise contentsScale so the layer expects it (else out-of-date).
+    double base = mfx_surfaces[si].scale == 1 ? mfx_layer_scale(layer, 0) : mfx_layer_scale(layer, 0) / mfx_surfaces[si].scale;
+    mfx_layer_scale(layer, base * k);
+    mfx_surfaces[si].scale = k;
+    VkSurfaceCapabilitiesKHR caps;
+    VkExtent2D rext = {(uint32_t)(copy->imageExtent.width * k + 0.5), (uint32_t)(copy->imageExtent.height * k + 0.5)};
+    if (r_caps && r_caps(probe_pd, copy->surface, &caps) == VK_SUCCESS && caps.currentExtent.width != 0xFFFFFFFF) rext = caps.currentExtent;
+    VkSwapchainCreateInfoKHR rc = *copy;
+    rc.imageExtent = rext;
+    rc.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkResult r = real_create_swapchain(d, &rc, a, sc);
+    if (r == VK_SUCCESS && vswap_make(d, copy, *sc, rext)) { *res = r; return 1; }
+    if (r == VK_SUCCESS) MD(vkDestroySwapchainKHR)(d, *sc, a);
+    mfx_layer_scale(layer, base);
+    mfx_surfaces[si].scale = 1;
+    return 0;
+}
+
+static PFN_vkGetSwapchainImagesKHR r_scimgs;
+static VkResult VKAPI_CALL h_scimgs(VkDevice d, VkSwapchainKHR sc, uint32_t *n, VkImage *imgs) {
+    VSwap *v = vswap_find(sc);
+    if (!v) return r_scimgs(d, sc, n, imgs);
+    if (!imgs) { *n = v->n; return VK_SUCCESS; }
+    uint32_t c = *n < v->n ? *n : v->n;
+    memcpy(imgs, v->img, c * sizeof *imgs);
+    *n = c;
+    return c < v->n ? VK_INCOMPLETE : VK_SUCCESS;
+}
+static PFN_vkDestroySwapchainKHR r_destroysc;
+static void VKAPI_CALL h_destroysc(VkDevice d, VkSwapchainKHR sc, const VkAllocationCallbacks *a) {
+    for (int i = 0; i < 8; i++) if (vswaps[i] && vswaps[i]->sc == sc) { fprintf(stderr, "doomvk: metalfx swapchain destroyed after %llu frames\n", (unsigned long long)mfx_frame); vswap_free(vswaps[i]); vswaps[i] = NULL; }
+    r_destroysc(d, sc, a);
+}
+
+// Acquire on a stand-in swapchain: next slot once MetalFX has finished reading it; signal the game's semaphore/fence.
+static VkResult mfx_acquire(VSwap *v, VkSemaphore s, VkFence f, uint32_t *idx) {
+    uint32_t i = v->next++ % v->n;
+    mfx_wait(v->slot_val[i]);
+    if (s || f) {
+        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        if (s) si.signalSemaphoreCount = 1, si.pSignalSemaphores = &s;
+        r_submit(mfx_queue, 1, &si, f);
+    }
+    *idx = i;
+    return VK_SUCCESS;
+}
+
+static VkResult mfx_present(VkQueue q, const VkPresentInfoKHR *pi, VSwap *v) {
+    uint64_t n = mfx_frame++, b = 3 * n;
+    uint32_t slot = pi->pImageIndices[0];
+    // 1. game's frame done -> timeline b+1
+    VkPipelineStageFlags st[16];
+    for (uint32_t i = 0; i < pi->waitSemaphoreCount && i < 16; i++) st[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    uint64_t sig1 = b + 1, w0[16] = {0};
+    VkTimelineSemaphoreSubmitInfo t1 = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL, pi->waitSemaphoreCount < 16 ? pi->waitSemaphoreCount : 16, w0, 1, &sig1};
+    VkSubmitInfo s1 = {VK_STRUCTURE_TYPE_SUBMIT_INFO, &t1, t1.waitSemaphoreValueCount, pi->pWaitSemaphores, st, 0, NULL, 1, &mfx_tl};
+    r_submit(q, 1, &s1, VK_NULL_HANDLE);
+    // 2. MetalFX on our own Metal queue: waits b+1, signals b+2
+    mfx_encode(v->mfx, slot, mfx_event, b + 1, b + 2);
+    v->slot_val[slot] = b + 2;
+    // 3. copy into a real swapchain image (waits b+2, signals b+3), then present it
+    __typeof__(v->ring[0]) *r = &v->ring[n % MFX_RING];
+    mfx_wait(r->done);
+    uint32_t ri = 0;
+    VkResult ar = MD(vkAcquireNextImageKHR)(mfx_dev, v->sc, UINT64_MAX, r->acq, VK_NULL_HANDLE, &ri);
+    uint64_t sig3 = b + 3;
+    if (ar < 0) {  // keep the timeline moving so later waits don't hang
+        uint64_t w2 = b + 2;
+        VkTimelineSemaphoreSubmitInfo t = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL, 1, &w2, 1, &sig3};
+        VkPipelineStageFlags ws = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkSubmitInfo s = {VK_STRUCTURE_TYPE_SUBMIT_INFO, &t, 1, &mfx_tl, &ws, 0, NULL, 1, &mfx_tl};
+        r_submit(q, 1, &s, VK_NULL_HANDLE);
+        r->done = sig3;
+        return ar;
+    }
+    VkCommandBuffer cb = r->cb;
+    MD(vkResetCommandBuffer)(cb, 0);
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    MD(vkBeginCommandBuffer)(cb, &bi);
+    VkImageSubresourceRange rng = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageMemoryBarrier pre[2] = {
+        {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
+         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, v->up, rng},
+        {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, v->real[ri], rng}};
+    MD(vkCmdPipelineBarrier)(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, pre);
+    VkImageSubresourceLayers l = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    if (v->out.width == v->rext.width && v->out.height == v->rext.height) {
+        VkImageCopy c = {l, {0, 0, 0}, l, {0, 0, 0}, {v->out.width, v->out.height, 1}};
+        MD(vkCmdCopyImage)(cb, v->up, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, v->real[ri], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    } else {
+        VkImageBlit bl = {l, {{0, 0, 0}, {(int32_t)v->out.width, (int32_t)v->out.height, 1}}, l, {{0, 0, 0}, {(int32_t)v->rext.width, (int32_t)v->rext.height, 1}}};
+        MD(vkCmdBlitImage)(cb, v->up, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, v->real[ri], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+    }
+    VkImageMemoryBarrier post = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, v->real[ri], rng};
+    MD(vkCmdPipelineBarrier)(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &post);
+    MD(vkEndCommandBuffer)(cb);
+    VkSemaphore ws2[2] = {r->acq, mfx_tl}, ss2[2] = {r->pres, mfx_tl};
+    uint64_t wv[2] = {0, b + 2}, sv[2] = {0, sig3};
+    VkPipelineStageFlags wst[2] = {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT};
+    VkTimelineSemaphoreSubmitInfo t3 = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL, 2, wv, 2, sv};
+    VkSubmitInfo s3 = {VK_STRUCTURE_TYPE_SUBMIT_INFO, &t3, 2, ws2, wst, 1, &cb, 2, ss2};
+    r_submit(q, 1, &s3, VK_NULL_HANDLE);
+    r->done = sig3;
+    VkPresentInfoKHR rp = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &r->pres, 1, &v->sc, &ri, NULL};
+    VkResult res = real_present(q, &rp);
+    if (pi->pResults) pi->pResults[0] = res;
+    if (res >= 0) mfx_frames++;
+    if (res < 0) fprintf(stderr, "doomvk: metalfx present %llu slot %u real %u acquire %d present %d\n", (unsigned long long)n, slot, ri, ar, res);
+    return res;
+}
+// ---- end MetalFX ----
+
 static VkResult VKAPI_CALL hook_present(VkQueue q, const VkPresentInfoKHR *pi) {
     // shortcut: plain statics, fine because idTech presents from a single render thread.
     static uint32_t frames;
@@ -476,8 +828,11 @@ static VkResult VKAPI_CALL hook_present(VkQueue q, const VkPresentInfoKHR *pi) {
         t0 = now;
         const char *pr = getenv("DOOMVK_PROBE");
         VkPresentInfoKHR p2; VkSemaphore s2;
+        if (mfx_frames) fprintf(stderr, "doomvk: metalfx upscaled %llu frames\n", (unsigned long long)mfx_frames), mfx_frames = 0;
         if (pr && atoi(pr) && (p2.sType = 0, probe_frame(q, pi, &p2, &s2), p2.sType)) return TIMED(S_PRESENT, real_present(q, &p2));
     }
+    VSwap *v = pi->swapchainCount == 1 ? vswap_find(pi->pSwapchains[0]) : NULL;  // shortcut: one swapchain per present, as both games do
+    if (v) return TIMED(S_PRESENT, mfx_present(q, pi, v));
     return TIMED(S_PRESENT, real_present(q, pi));
 }
 
@@ -490,7 +845,9 @@ static VkResult VKAPI_CALL hook_create_swapchain(VkDevice d, const VkSwapchainCr
     if (!(vs && atoi(vs))) copy.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
     // A non-opaque layer shows a frame whose alpha is 0 as see-through (black on Wine's window).
     copy.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    VkResult r = real_create_swapchain(d, &copy, a, sc);
+    VkResult r;
+    if (mfx_create_swapchain(d, &copy, a, sc, &r)) return r;
+    r = real_create_swapchain(d, &copy, a, sc);
     if (r != VK_SUCCESS) r = real_create_swapchain(d, ci, a, sc), copy = *ci;
     if (r == VK_SUCCESS) probe_dev = d, probe_sc = *sc, probe_ext = ci->imageExtent, watchdog_start();
     fprintf(stderr, "doomvk: swapchain %ux%u, %u images, present mode %d (game asked %d), format %d space %d usage 0x%x alpha %d->%d -> %d\n",
@@ -599,9 +956,16 @@ static VkResult VKAPI_CALL h_query(VkDevice d, VkQueryPool p, uint32_t first, ui
     return r;
 }
 static VkResult VKAPI_CALL h_acquire(VkDevice d, VkSwapchainKHR sc, uint64_t t, VkSemaphore s, VkFence f, uint32_t *i) {
+    VSwap *v = vswap_find(sc);
+    if (v) return mfx_acquire(v, s, f, i);
     VkResult r = TIMED(S_ACQUIRE, r_acquire(d, sc, t, s, f, i));
     char op[120]; snprintf(op, sizeof op, "acquire -> %d", r); fence_note(f, op);
     return r;
+}
+static PFN_vkAcquireNextImage2KHR r_acquire2;
+static VkResult VKAPI_CALL h_acquire2(VkDevice d, const VkAcquireNextImageInfoKHR *ai, uint32_t *i) {
+    VSwap *v = vswap_find(ai->swapchain);
+    return v ? mfx_acquire(v, ai->semaphore, ai->fence, i) : r_acquire2(d, ai, i);
 }
 static VkResult VKAPI_CALL h_endcb(VkCommandBuffer cb) { return TIMED(S_ENDCB, r_endcb(cb)); }
 static VkResult VKAPI_CALL h_alloc(VkDevice d, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *s) { return TIMED(S_ALLOC, hook_alloc_sets(d, ai, s)); }
@@ -1105,6 +1469,15 @@ static const struct { const char *name; void **real; void *hook; } timed_hooks[]
     {"vkDeviceWaitIdle", (void **)&r_didle, (void *)h_didle},
     {"vkGetQueryPoolResults", (void **)&r_query, (void *)h_query},
     {"vkAcquireNextImageKHR", (void **)&r_acquire, (void *)h_acquire},
+    {"vkAcquireNextImage2KHR", (void **)&r_acquire2, (void *)h_acquire2},
+    {"vkGetSwapchainImagesKHR", (void **)&r_scimgs, (void *)h_scimgs},
+    {"vkDestroySwapchainKHR", (void **)&r_destroysc, (void *)h_destroysc},
+    {"vkGetDeviceQueue", (void **)&r_getq, (void *)h_getq},
+    {"vkGetDeviceQueue2", (void **)&r_getq2, (void *)h_getq2},
+    {"vkCreateMetalSurfaceEXT", (void **)&r_metalsurf, (void *)h_metalsurf},
+    {"vkCreateMacOSSurfaceMVK", (void **)&r_macsurf, (void *)h_macsurf},
+    {"vkGetPhysicalDeviceSurfaceCapabilitiesKHR", (void **)&r_caps, (void *)h_caps},
+    {"vkGetPhysicalDeviceSurfaceCapabilities2KHR", (void **)&r_caps2, (void *)h_caps2},
     {"vkEndCommandBuffer", (void **)&r_endcb, (void *)h_endcb},
     {"vkUpdateDescriptorSets", (void **)&r_update, (void *)h_update},
     {"vkCreateGraphicsPipelines", (void **)&r_gfxpipe, (void *)h_gfxpipe},

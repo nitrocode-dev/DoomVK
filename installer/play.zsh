@@ -27,6 +27,15 @@ detroit_fixes() {
       -e 's/("FRAME_RATE_LIMIT": )0/\11/' \
       -e 's/("(SHADOW_QUALITY|MOTION_BLUR|VOLUMETRIC_LIGHTING|SCREEN_SPACE_REFLECTION)": )[0-9]+/\11/' "$g"
   fi
+  # Cutscene blur fix (found by RisenSamurai): under MoltenVK the forced dialogue depth of field draws blurry
+  # cutouts over faces. Turn DoF off and flip the one byte that forces it (0x41 -> 0x7F), keeping a backup.
+  # Steam puts the original exe back after a game update or a file check; the next launch re-applies this.
+  [[ -f $g ]] && sed -i '' -E 's/("DEPTH_OF_FIELD": )[0-9]+/\10/' "$g"
+  local exe="$DETROIT_DIR/DetroitBecomeHuman.exe"
+  if perl -0777 -ne 'my $n = () = /\x41\xC7\x83\x40\x01\x00\x00\x31\x00\x00/g; exit($n == 1 ? 0 : 1)' "$exe" 2>/dev/null; then
+    [[ -f $exe.before-dof-fix ]] || cp -p "$exe" "$exe.before-dof-fix"
+    perl -0777 -pi -e 's/\x41(\xC7\x83\x40\x01\x00\x00\x31\x00\x00)/\x7F$1/' "$exe"
+  fi
   # With neither a cache file nor this marker the game spins on a black screen; the marker makes it rebuild.
   [[ -d $c && ! -e $c/VkPipelineCache.bin && ! -e $c/CorruptedCache ]] && touch "$c/CorruptedCache"
 }

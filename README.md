@@ -40,6 +40,12 @@ Each game's log is in `~/Library/Logs` (`doom-eternal.log`, `detroit.log`), with
 - **Detroit settings**: until its first-run setup is finished, Detroit resets to auto-detected settings (30 fps cap,
   double resolution, Ultra). The launcher then puts back the ones that hold 60: screen resolution, 60 fps limit,
   and shadows, volumetric lighting, reflections and motion blur on Medium (`detroit-GraphicOptions.JSON.tuned`).
+- **Detroit cutscene blur** (found by [RisenSamurai](https://github.com/RisenSamurai/Detroit-Become-Human-Performance-boost-MetalFX)): under MoltenVK the forced
+  dialogue depth of field draws blurry cutouts over faces. The launcher turns DoF off and flips the one exe byte
+  that forces it (backup kept as `DetroitBecomeHuman.exe.before-dof-fix`; re-applied after Steam restores the exe).
+- **MetalFX upscaling** (`DOOMVK_METALFX=1`, idea and approach from RisenSamurai's MIT-licensed layer): the game draws
+  at its own resolution and Apple's MetalFX spatial scaler upscales each frame to the Retina size
+  (`DOOMVK_METALFX_OUT`, default 2x) instead of macOS stretching it.
 - **Apps**: the game apps declare microphone and camera usage texts; without them macOS kills a Wine game that
   touches either.
 
