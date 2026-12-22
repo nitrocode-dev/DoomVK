@@ -469,6 +469,7 @@ static uint64_t frame_wait(uint64_t now, uint64_t *next, uint64_t interval) {
 }
 
 // ---- MetalFX upscaling (DOOMVK_METALFX=1) ----
+// Approach adapted from RisenSamurai's Detroit-Become-Human-Performance-boost-MetalFX (MIT, (c) 2026 Vladislav).
 // The game gets stand-in swapchain images at its own size; each presented frame is upscaled by MTLFXSpatialScaler
 // (metalfx.m) into a private image and copied into a real swapchain image of output size. Ordering runs through one
 // timeline semaphore exported as an MTLSharedEvent, per frame n: 3n+1 game frame done, 3n+2 upscaled, 3n+3 copied.
@@ -477,6 +478,7 @@ void *mfx_create(void *dev, void *const *src, uint32_t n, void *dst, uint32_t in
 int mfx_encode(void *ctx, uint32_t slot, void *event, uint64_t wait, uint64_t signal);
 void mfx_destroy(void *ctx);
 double mfx_layer_scale(void *layer_or_view, double scale);
+void hud_show_fps(double fps);  // metalfx.m: on-screen FPS counter
 
 static int mfx_on(void) { static int on = -1; if (on < 0) { const char *v = getenv("DOOMVK_METALFX"); on = v && atoi(v); } return on; }
 static double mfx_out(void) { const char *v = getenv("DOOMVK_METALFX_OUT"); double s = v ? atof(v) : 2.0; return s < 1 ? 1 : s > 3 ? 3 : s; }
@@ -822,6 +824,12 @@ static VkResult VKAPI_CALL hook_present(VkQueue q, const VkPresentInfoKHR *pi) {
     }
     uint64_t now = now_ns();
     if (!t0) t0 = now;
+    static int hud = -1;  // FPS counter, refreshed twice a second
+    static uint32_t hud_frames;
+    static uint64_t hud_t0;
+    if (hud < 0) { const char *h = getenv("DOOMVK_HUD"); hud = h ? atoi(h) : 0; }
+    if (hud && (++hud_frames, !hud_t0 ? (hud_t0 = now, 0) : now - hud_t0 >= 500000000ull))
+        hud_show_fps(hud_frames * 1e9 / (now - hud_t0)), hud_frames = 0, hud_t0 = now;
     if (++frames, now - t0 >= 5000000000ull) {
         report(frames, (now - t0) / 1e9);
         frames = 0;

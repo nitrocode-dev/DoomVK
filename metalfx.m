@@ -91,3 +91,35 @@ double mfx_layer_scale(void *layer_or_view, double scale) {
     }
     return old;
 }
+
+// FPS counter (DOOMVK_HUD=1): a small click-through label in the screen's top-right corner. It's an NSPanel in the
+// game's own process, shown only while the game is the active app. Built on the main thread, where
+// Wine runs Cocoa.
+static NSPanel *hud_panel;
+static NSTextField *hud_label;
+void hud_show_fps(double fps) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (!hud_panel) {
+      NSRect sf = NSScreen.mainScreen.visibleFrame;
+      hud_panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(NSMaxX(sf) - 104, NSMaxY(sf) - 32, 96, 24)
+                                             styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                               backing:NSBackingStoreBuffered
+                                                 defer:NO];
+      hud_panel.level = NSStatusWindowLevel;
+      hud_panel.ignoresMouseEvents = YES;
+      hud_panel.opaque = NO;
+      hud_panel.backgroundColor = [NSColor colorWithWhite:0 alpha:0.55];
+      hud_panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+      hud_label = [NSTextField labelWithString:@""];
+      hud_label.frame = NSMakeRect(0, 2, 96, 20);
+      hud_label.alignment = NSTextAlignmentCenter;
+      hud_label.textColor = NSColor.greenColor;
+      hud_label.font = [NSFont monospacedDigitSystemFontOfSize:15 weight:NSFontWeightSemibold];
+      [hud_panel.contentView addSubview:hud_label];
+    }
+    // Shown only while the game is the active app (hidesOnDeactivate alone misses a game that never came to front).
+    if (NSApp.isActive) [hud_panel orderFrontRegardless];
+    else [hud_panel orderOut:nil];
+    hud_label.stringValue = [NSString stringWithFormat:@"%.0f FPS", fps];
+  });
+}

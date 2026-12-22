@@ -59,4 +59,22 @@ Needs Xcode's command line tools. Put the macOS `libMoltenVK.dylib` from the
 
 - CrossOver only: the shim hooks in through CrossOver's `CX_LIBVULKAN`.
 - After a CrossOver update, open the installer again (it copies CrossOver's MoltenVK for the fallback).
-- MoltenVK is Apache-2.0 (Khronos Group); the installer bundles its dylib.
+
+## FPS counter
+
+Off by default. To show it, set `DOOMVK_HUD=1` in the game's file in
+`~/Library/Application Support/DoomVK Fixes` (`doom.env` or `detroit.env`), or in this repo before building.
+It's a small green label in the screen's top-right corner, shown only while the game is in front.
+
+## Credits
+
+- **[RisenSamurai](https://github.com/RisenSamurai)**, [Detroit-Become-Human-Performance-boost-MetalFX](https://github.com/RisenSamurai/Detroit-Become-Human-Performance-boost-MetalFX)
+  (MIT, Copyright (c) 2026 Vladislav): the Detroit cutscene blur fix (the depth-of-field byte patch) and the
+  MetalFX upscaling approach (stand-in swapchain images upscaled with `MTLFXSpatialScaler`), which DoomVK's
+  `metalfx.m` and swapchain code are adapted from.
+- [MoltenVK](https://github.com/KhronosGroup/MoltenVK) and [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers)
+  (Apache-2.0, The Khronos Group).
+
+## License
+
+MIT, see [LICENSE](LICENSE). Parts adapted from RisenSamurai's project keep their MIT notice, above.
