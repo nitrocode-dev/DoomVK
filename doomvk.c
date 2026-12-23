@@ -1010,7 +1010,42 @@ static VkResult VKAPI_CALL h_acquire2(VkDevice d, const VkAcquireNextImageInfoKH
     VSwap *v = vswap_find(ai->swapchain);
     return v ? mfx_acquire(v, ai->semaphore, ai->fence, i) : r_acquire2(d, ai, i);
 }
-static VkResult VKAPI_CALL h_endcb(VkCommandBuffer cb) { return TIMED(S_ENDCB, r_endcb(cb)); }
+// When a pipeline can't be built the game still binds the null handle it got; MoltenVK then crashes and the picture freezes.
+// Such binds are skipped, and so are the draws or dispatches that would use them, until a real pipeline is bound.
+#define NULLPIPE_MAX 64  // command buffers being recorded with a missing pipeline bound
+static struct { VkCommandBuffer cb; uint32_t points; } nullpipe[NULLPIPE_MAX];
+static uint32_t nullpipe_n;
+static pthread_mutex_t nullpipe_lock = PTHREAD_MUTEX_INITIALIZER;
+static int pipe_missing(VkCommandBuffer cb, VkPipelineBindPoint bp) {
+    if (!__atomic_load_n(&nullpipe_n, __ATOMIC_ACQUIRE)) return 0;
+    int hit = 0;
+    pthread_mutex_lock(&nullpipe_lock);
+    for (int i = 0; i < NULLPIPE_MAX; i++) if (nullpipe[i].cb == cb) hit = nullpipe[i].points >> bp & 1;
+    pthread_mutex_unlock(&nullpipe_lock);
+    return hit;
+}
+// Set or clear bind points for a command buffer.
+static void pipe_mark(VkCommandBuffer cb, uint32_t set, uint32_t clear) {
+    if (!set && !__atomic_load_n(&nullpipe_n, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&nullpipe_lock);
+    int at = -1;
+    for (int i = 0; i < NULLPIPE_MAX; i++) if (nullpipe[i].cb == cb || (at < 0 && !nullpipe[i].cb)) { at = i; if (nullpipe[i].cb) break; }
+    if (at >= 0 && (set || nullpipe[at].cb)) {
+        if (!nullpipe[at].cb) nullpipe[at].cb = cb, __atomic_add_fetch(&nullpipe_n, 1, __ATOMIC_RELEASE);
+        nullpipe[at].points = (nullpipe[at].points | set) & ~clear;
+        if (!nullpipe[at].points) nullpipe[at].cb = NULL, __atomic_sub_fetch(&nullpipe_n, 1, __ATOMIC_RELEASE);
+    } else if (set) fprintf(stderr, "doomvk: too many command buffers with a missing pipeline\n");
+    pthread_mutex_unlock(&nullpipe_lock);
+}
+static PFN_vkCmdBindPipeline r_bindpipe;
+static void VKAPI_CALL h_bindpipe(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
+    if (bp > 1) { if (p) r_bindpipe(cb, bp, p); return; }
+    pipe_mark(cb, p ? 0 : 1u << bp, p ? 1u << bp : 0);
+    if (p) { r_bindpipe(cb, bp, p); return; }
+    static int said;
+    if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) fprintf(stderr, "doomvk: game uses a pipeline that failed to build; skipping what it draws\n");
+}
+static VkResult VKAPI_CALL h_endcb(VkCommandBuffer cb) { pipe_mark(cb, 0, ~0u); return TIMED(S_ENDCB, r_endcb(cb)); }
 static VkResult VKAPI_CALL h_alloc(VkDevice d, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *s) { return TIMED(S_ALLOC, hook_alloc_sets(d, ai, s)); }
 static void VKAPI_CALL h_update(VkDevice d, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) {
     uint64_t t = now_ns();
@@ -1484,11 +1519,17 @@ static void VKAPI_CALL h_destroyimg(VkDevice d, VkImage img, const VkAllocationC
 // Command counters (diagnostics): how much each frame actually draws.
 #define COUNTED(i, T, name, params, args) static T r_##name; \
     static void VKAPI_CALL h_##name params { __atomic_add_fetch(&stat_calls[i], 1, __ATOMIC_RELAXED); r_##name args; }
-COUNTED(S_DRAW, PFN_vkCmdDraw, draw, (VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, uint32_t e), (c, a, b, d, e))
-COUNTED(S_DRAWIDX, PFN_vkCmdDrawIndexed, drawidx, (VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, int32_t e, uint32_t f), (c, a, b, d, e, f))
-COUNTED(S_DRAWIND, PFN_vkCmdDrawIndirect, drawind, (VkCommandBuffer c, VkBuffer b, VkDeviceSize o, uint32_t n, uint32_t st), (c, b, o, n, st))
-COUNTED(S_DRAWIDXIND, PFN_vkCmdDrawIndexedIndirect, drawidxind, (VkCommandBuffer c, VkBuffer b, VkDeviceSize o, uint32_t n, uint32_t st), (c, b, o, n, st))
-COUNTED(S_DISPATCH, PFN_vkCmdDispatch, dispatch, (VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z), (c, x, y, z))
+#define PIPED(bp, i, T, name, params, args) static T r_##name; \
+    static void VKAPI_CALL h_##name params { if (pipe_missing(c, bp)) return; __atomic_add_fetch(&stat_calls[i], 1, __ATOMIC_RELAXED); r_##name args; }
+PIPED(VK_PIPELINE_BIND_POINT_GRAPHICS, S_DRAW, PFN_vkCmdDraw, draw, (VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, uint32_t e), (c, a, b, d, e))
+PIPED(VK_PIPELINE_BIND_POINT_GRAPHICS, S_DRAWIDX, PFN_vkCmdDrawIndexed, drawidx, (VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, int32_t e, uint32_t f), (c, a, b, d, e, f))
+PIPED(VK_PIPELINE_BIND_POINT_GRAPHICS, S_DRAWIND, PFN_vkCmdDrawIndirect, drawind, (VkCommandBuffer c, VkBuffer b, VkDeviceSize o, uint32_t n, uint32_t st), (c, b, o, n, st))
+PIPED(VK_PIPELINE_BIND_POINT_GRAPHICS, S_DRAWIDXIND, PFN_vkCmdDrawIndexedIndirect, drawidxind, (VkCommandBuffer c, VkBuffer b, VkDeviceSize o, uint32_t n, uint32_t st), (c, b, o, n, st))
+PIPED(VK_PIPELINE_BIND_POINT_COMPUTE, S_DISPATCH, PFN_vkCmdDispatch, dispatch, (VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z), (c, x, y, z))
+PIPED(VK_PIPELINE_BIND_POINT_COMPUTE, S_DISPATCH, PFN_vkCmdDispatchIndirect, dispatchind, (VkCommandBuffer c, VkBuffer b, VkDeviceSize o), (c, b, o))
+PIPED(VK_PIPELINE_BIND_POINT_COMPUTE, S_DISPATCH, PFN_vkCmdDispatchBase, dispatchbase, (VkCommandBuffer c, uint32_t bx, uint32_t by, uint32_t bz, uint32_t x, uint32_t y, uint32_t z), (c, bx, by, bz, x, y, z))
+PIPED(VK_PIPELINE_BIND_POINT_GRAPHICS, S_DRAWIND, PFN_vkCmdDrawIndirectCount, drawindcnt, (VkCommandBuffer c, VkBuffer b, VkDeviceSize o, VkBuffer cb, VkDeviceSize co, uint32_t n, uint32_t st), (c, b, o, cb, co, n, st))
+PIPED(VK_PIPELINE_BIND_POINT_GRAPHICS, S_DRAWIDXIND, PFN_vkCmdDrawIndexedIndirectCount, drawidxindcnt, (VkCommandBuffer c, VkBuffer b, VkDeviceSize o, VkBuffer cb, VkDeviceSize co, uint32_t n, uint32_t st), (c, b, o, cb, co, n, st))
 COUNTED(S_RPASS, PFN_vkCmdBeginRenderPass, rpass, (VkCommandBuffer c, const VkRenderPassBeginInfo *b, VkSubpassContents sc), (c, b, sc))
 COUNTED(S_RENDERING, PFN_vkCmdBeginRendering, rendering, (VkCommandBuffer c, const VkRenderingInfo *ri), (c, ri))
 COUNTED(S_BLIT, PFN_vkCmdBlitImage, blit, (VkCommandBuffer c, VkImage si, VkImageLayout sl, VkImage di, VkImageLayout dl, uint32_t n, const VkImageBlit *r, VkFilter f), (c, si, sl, di, dl, n, r, f))
@@ -1521,6 +1562,16 @@ static const struct { const char *name; void **real; void *hook; } timed_hooks[]
     {"vkCmdDrawIndirect", (void **)&r_drawind, (void *)h_drawind},
     {"vkCmdDrawIndexedIndirect", (void **)&r_drawidxind, (void *)h_drawidxind},
     {"vkCmdDispatch", (void **)&r_dispatch, (void *)h_dispatch},
+    {"vkCmdBindPipeline", (void **)&r_bindpipe, (void *)h_bindpipe},
+    {"vkCmdDispatchIndirect", (void **)&r_dispatchind, (void *)h_dispatchind},
+    {"vkCmdDispatchBase", (void **)&r_dispatchbase, (void *)h_dispatchbase},
+    {"vkCmdDispatchBaseKHR", (void **)&r_dispatchbase, (void *)h_dispatchbase},
+    {"vkCmdDrawIndirectCount", (void **)&r_drawindcnt, (void *)h_drawindcnt},
+    {"vkCmdDrawIndirectCountKHR", (void **)&r_drawindcnt, (void *)h_drawindcnt},
+    {"vkCmdDrawIndirectCountAMD", (void **)&r_drawindcnt, (void *)h_drawindcnt},
+    {"vkCmdDrawIndexedIndirectCount", (void **)&r_drawidxindcnt, (void *)h_drawidxindcnt},
+    {"vkCmdDrawIndexedIndirectCountKHR", (void **)&r_drawidxindcnt, (void *)h_drawidxindcnt},
+    {"vkCmdDrawIndexedIndirectCountAMD", (void **)&r_drawidxindcnt, (void *)h_drawidxindcnt},
     {"vkCmdBeginRenderPass", (void **)&r_rpass, (void *)h_rpass},
     {"vkCmdBeginRendering", (void **)&r_rendering, (void *)h_rendering},
     {"vkCmdBeginRenderingKHR", (void **)&r_rendering, (void *)h_rendering},
@@ -1636,9 +1687,9 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance inst, 
 }
 
 #ifdef DOOMVK_TEST
+#include <assert.h>
 static uint64_t fake_freed;
 static void VKAPI_CALL fake_free_impl(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) { (void)d, (void)a; fake_freed = (uint64_t)m; }
-#include <assert.h>
 #include <stdint.h>
 static uint32_t seen_sets, seen_count, next_handle = 1, resets, destroys;
 static VkDescriptorPool dry_pool;  // fake MoltenVK: this pool always "runs dry"
@@ -1656,6 +1707,11 @@ static VkResult VKAPI_CALL fake_alloc(VkDevice d, const VkDescriptorSetAllocateI
 }
 static VkResult VKAPI_CALL fake_reset(VkDevice d, VkDescriptorPool p, VkDescriptorPoolResetFlags f) { resets++; return VK_SUCCESS; }
 static void VKAPI_CALL fake_destroy(VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) { destroys++; }
+static int fake_binds, fake_draws;
+static void VKAPI_CALL fake_bindpipe(VkCommandBuffer c, VkPipelineBindPoint b, VkPipeline p) { (void)c, (void)b; assert(p); fake_binds++; }
+static void VKAPI_CALL fake_draw(VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, uint32_t e) { (void)c, (void)a, (void)b, (void)d, (void)e; fake_draws++; }
+static void VKAPI_CALL fake_dispatch(VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z) { (void)c, (void)x, (void)y, (void)z; fake_draws++; }
+static VkResult VKAPI_CALL fake_endcb(VkCommandBuffer c) { (void)c; return VK_SUCCESS; }
 static size_t fake_cache_size; static int fake_merges;
 static VkResult VKAPI_CALL fake_pcdata(VkDevice d, VkPipelineCache c, size_t *n, void *p) { (void)d, (void)c, (void)p; *n = fake_cache_size; return VK_SUCCESS; }
 static VkResult VKAPI_CALL fake_pcmerge(VkDevice d, VkPipelineCache c, uint32_t n, const VkPipelineCache *s) { (void)d, (void)c, (void)n, (void)s; fake_merges++; return VK_SUCCESS; }
@@ -1749,6 +1805,16 @@ int main(void) {
         fake_cache_size = BIG_CACHE / 2;
         assert(h_pcmerge(NULL, dst, 3, src) == VK_SUCCESS && fake_merges == 1 && big_caches[0] == dst);
         h_pcdestroy(NULL, dst, NULL); assert(big_caches[0] == NULL);
+    }
+    {   // missing pipeline: its bind and draws are skipped, per command buffer and bind point, until a real bind or the end
+        VkCommandBuffer a = (VkCommandBuffer)0x10, b = (VkCommandBuffer)0x20; VkPipeline ok = (VkPipeline)0x30;
+        r_bindpipe = fake_bindpipe, r_draw = fake_draw, r_dispatch = fake_dispatch, r_endcb = fake_endcb;
+        h_bindpipe(a, 0, ok); h_draw(a, 3, 1, 0, 0); assert(fake_binds == 1 && fake_draws == 1);
+        h_bindpipe(b, 0, NULL); h_bindpipe(a, 0, NULL); h_bindpipe(a, 0, NULL); assert(fake_binds == 1 && nullpipe_n == 2);
+        h_draw(a, 3, 1, 0, 0); h_draw(b, 3, 1, 0, 0); assert(fake_draws == 1);
+        h_dispatch(a, 1, 1, 1); assert(fake_draws == 2);
+        h_bindpipe(b, 0, ok); h_draw(b, 3, 1, 0, 0); h_draw(a, 3, 1, 0, 0); assert(fake_draws == 3 && nullpipe_n == 1);
+        h_endcb(a); assert(!nullpipe_n); h_draw(a, 3, 1, 0, 0); assert(fake_draws == 4);
     }
     {   // shader module table: handles sharing a home slot, delete from the middle, the rest stay findable, nothing left behind
         VkShaderModule ms[32]; int nm = 0;

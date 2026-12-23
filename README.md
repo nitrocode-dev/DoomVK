@@ -54,8 +54,8 @@ Which DOOM fix gave what, in the menu:
 | Recording Metal commands on the game's threads (later turned off: it caused the flicker) | 49 |
 | MoltenVK 1.4.2 instead of 1.2.10 | about 166, now capped at 120 by vsync |
 
-Known problems: in at least one DOOM level a flat, mirror-like sheet can cover a room and move with you. A reported
-Detroit freeze in chapter 1 may be fixed by the memory change in v1.4, but that isn't confirmed.
+Known problems: in at least one DOOM level a flat, mirror-like sheet can cover a room and move with you. v1.6 fixes a
+Detroit freeze caught on this Mac; whether it's the same one reported in chapter 1 isn't confirmed.
 
 ## What it fixes
 
@@ -70,6 +70,8 @@ Detroit freeze in chapter 1 may be fixed by the memory change in v1.4, but that 
   - gives Detroit a placeholder pipeline cache when MoltenVK's grows past 1 GiB (2.2 GB here). The game can't save
     one that big, so without this it recompiles its shaders for 6 minutes on every launch;
   - skips merging Detroit's compile caches when the result would be too big to save (a 25 s stall and 8 GB of memory);
+  - skips a pipeline that failed to build, and what it would draw: Detroit uses it anyway, which crashed MoltenVK and
+    froze the picture for good;
   - logs freezes: what the game was waiting for and how much memory it used;
   - defers `vkFreeMemory` until the images and buffers bound to that memory are gone (MoltenVK 1.4.2 aborts
     otherwise);
