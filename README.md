@@ -18,10 +18,10 @@ Security, scroll down and click **Open Anyway**. (On macOS 14 and older, right-c
 **Updating:** close the games, then download and open the new installer. It replaces the fixes and keeps the settings you
 changed in `doom.env` and `detroit.env`. Games, saves and compiled shaders aren't touched.
 
-**Detroit, first time only:** let the shader compile finish (6 to 10 minutes, window in front), go through the
+**Detroit, first time only:** let the shader compile finish (10 to 15 minutes on an M3 Pro, window in front), go through the
 language/brightness setup, then quit and open it again before you play. That second start gets the 60 fps settings and
 uses far less memory. Later starts skip that long
-compile, but new areas can still slow down for up to a minute while their shaders are built.
+compile, but new areas can still slow down for a short while as their shaders are built.
 
 For Detroit, allow the two prompts on its first launch (control System Events, Accessibility): the app then
 presses OK on the game's "graphics card not officially supported" box, which otherwise appears every launch.
@@ -42,9 +42,10 @@ Measured on one Mac: M3 Pro, 18 GB, macOS 26, CrossOver 26.3. Other Macs will di
 |---|---|---|
 | Picture | black screen | works |
 | Gameplay (first chapter, 1728x1117) | 50 to 52 fps on Ultra, once it ran | **59 to 60 fps** with the tuned settings |
-| Memory after the first shader compile | 14 GB | **about 6 GB** (about 3 GB on later starts) |
+| Memory after the first shader compile | 14 GB | **2.6 GB** (5 to 9 GB while playing) |
 | Speed right after that compile | 5 fps | **56 fps** |
-| Long shader compile at startup | 6 to 10 minutes on every start | first start only |
+| Long shader compile at startup | 6 to 10 minutes on every start | first start only, about 14 minutes |
+| Building shaders in a new area | about 75 a second, 1 to 3 fps | **about 220 a second**, short dips |
 
 Which DOOM fix gave what, in the menu:
 
@@ -55,8 +56,8 @@ Which DOOM fix gave what, in the menu:
 | Recording Metal commands on the game's threads (later turned off: it caused the flicker) | 49 |
 | MoltenVK 1.4.2 instead of 1.2.10 | about 166, now capped at 120 by vsync |
 
-Known problems: Detroit's full shader set is too big for the game to save, so it builds many shaders again when you first
-reach a new area (seen here: 1 to 3 fps for about a minute). Those are then saved. In at least one DOOM level a flat, mirror-like sheet can cover a room and move with you. v1.6 fixes a
+Known problems: Detroit builds shaders when you reach a new area, so expect a short slowdown there (about 15 seconds
+here, over a minute before v1.7). Its heaviest scenes can drop to 12 to 18 fps on an M3 Pro at 3456x2234. In at least one DOOM level a flat, mirror-like sheet can cover a room and move with you. v1.6 fixes a
 Detroit freeze caught on this Mac: in 10 minutes of play afterwards the same shader failure came up twice and the game
 kept running. Whether it's the same freeze reported in chapter 1 isn't confirmed.
 
@@ -72,7 +73,8 @@ kept running. Whether it's the same freeze reported in chapter 1 isn't confirmed
     pipeline cache (MoltenVK's cache can hand back a shader converted for another vertex layout);
   - gives Detroit a placeholder pipeline cache when MoltenVK's grows past 1 GiB (2.2 GB here). The game can't save
     one that big, so without this it recompiles its shaders for 6 minutes on every launch;
-  - skips merging Detroit's compile caches when the result would be too big to save (a 25 s stall and 8 GB of memory);
+  - keeps MoltenVK's pipeline cache out of Detroit (`DOOMVK_NO_PIPELINE_CACHE`): one lock around it made 11 loading
+    threads build one shader at a time, and it held gigabytes of shader source. macOS's own shader cache still applies;
   - skips a pipeline that failed to build, and what it would draw: Detroit uses it anyway, which crashed MoltenVK and
     froze the picture for good;
   - logs freezes: what the game was waiting for and how much memory it used;

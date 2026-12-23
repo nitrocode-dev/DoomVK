@@ -1264,8 +1264,16 @@ static VkShaderModule vfix_module(VkDevice d, const VkGraphicsPipelineCreateInfo
     return VK_NULL_HANDLE;
 }
 
+// MoltenVK holds one lock on the pipeline cache while it converts and compiles a shader, so Detroit's 11 loading threads
+// build one shader at a time (1-3 fps for a minute in a new area). Without the cache each shader module has its own lock.
+static int no_pipe_cache(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DOOMVK_NO_PIPELINE_CACHE"); on = e && atoi(e); }
+    return on;
+}
 static VkResult VKAPI_CALL h_gfxpipe(VkDevice d, VkPipelineCache pc, uint32_t n, const VkGraphicsPipelineCreateInfo *ci,
                                      const VkAllocationCallbacks *a, VkPipeline *p) {
+    if (no_pipe_cache()) pc = VK_NULL_HANDLE;
     VkResult r = TIMED(S_GFXPIPE, r_gfxpipe(d, pc, n, ci, a, p));
     if (r < 0 && vfix_on()) {  // retry each failed pipeline with missing vertex inputs zeroed
         VkResult all = VK_SUCCESS;
@@ -1296,6 +1304,7 @@ static VkResult VKAPI_CALL h_gfxpipe(VkDevice d, VkPipelineCache pc, uint32_t n,
 }
 static VkResult VKAPI_CALL h_comppipe(VkDevice d, VkPipelineCache pc, uint32_t n, const VkComputePipelineCreateInfo *ci,
                                       const VkAllocationCallbacks *a, VkPipeline *p) {
+    if (no_pipe_cache()) pc = VK_NULL_HANDLE;
     VkResult r = TIMED(S_COMPPIPE, r_comppipe(d, pc, n, ci, a, p));
     if (r < 0) fprintf(stderr, "doomvk: %u compute pipelines failed: %d\n", n, r);
     return r;
@@ -1344,7 +1353,7 @@ static void big_cache_swap(VkPipelineCache from, VkPipelineCache to) {  // (NULL
     }
 }
 static VkResult VKAPI_CALL h_pcdata(VkDevice d, VkPipelineCache c, size_t *size, void *data) {
-    int big = 0;
+    int big = no_pipe_cache();  // nothing in it: the game still needs a file, or it recompiles everything at every start
     for (int i = 0; i < 16; i++) big |= __atomic_load_n(&big_caches[i], __ATOMIC_RELAXED) == c;
     if (!big) {
         size_t real = 0;
@@ -1381,6 +1390,7 @@ static VkResult VKAPI_CALL h_pcdata(VkDevice d, VkPipelineCache c, size_t *size,
 }
 static PFN_vkMergePipelineCaches r_pcmerge;
 static VkResult VKAPI_CALL h_pcmerge(VkDevice d, VkPipelineCache dst, uint32_t n, const VkPipelineCache *src) {
+    if (no_pipe_cache()) return VK_SUCCESS;
     uint64_t t = now_ns();
     // Detroit merges its 12 compile caches after the first-run compile: 25 s, and about 5 GB more memory that it keeps
     // (14 GB in all), for a cache too big to save. A merge is only a hint, so skip it when the result would be that big.
@@ -1403,7 +1413,8 @@ static void VKAPI_CALL h_pcdestroy(VkDevice d, VkPipelineCache c, const VkAlloca
 static PFN_vkCreatePipelineCache r_pccreate;
 static VkResult VKAPI_CALL h_pccreate(VkDevice d, const VkPipelineCacheCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineCache *c) {
     VkPipelineCacheCreateInfo copy = *ci;
-    if (ci->initialDataSize >= 32 + sizeof FAKE_CACHE_TAG &&
+    if (no_pipe_cache()) copy.initialDataSize = 0, copy.pInitialData = NULL;
+    else if (ci->initialDataSize >= 32 + sizeof FAKE_CACHE_TAG &&
         !memcmp((const uint8_t *)ci->pInitialData + 32, FAKE_CACHE_TAG, sizeof FAKE_CACHE_TAG))
         copy.initialDataSize = 0, copy.pInitialData = NULL, fprintf(stderr, "doomvk: game loaded the placeholder pipeline cache\n");
     else if (ci->initialDataSize)
