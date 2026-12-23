@@ -7,7 +7,9 @@ MVK=mvk-1.4.2  # upstream MoltenVK 1.4.2: libMoltenVK.dylib from github.com/Khro
 [[ -f $MVK/libMoltenVK.dylib ]] || { echo "put MoltenVK 1.4.2's libMoltenVK.dylib (macOS, dynamic) in $MVK/"; exit 1; }
 [[ -d Vulkan-Headers ]] || git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers
 # The shim finds MoltenVK through @rpath = its own folder, so it works next to either MoltenVK.
-FLAGS=(-arch x86_64 -Wall -IVulkan-Headers/include -DREAL_MVK='"@rpath/libMoltenVK.dylib"')
+VERSION=1.8
+export MACOSX_DEPLOYMENT_TARGET=13.0  # else clang builds for this Mac's macOS only
+FLAGS=(-arch x86_64 -Wall -IVulkan-Headers/include -DREAL_MVK='"@rpath/libMoltenVK.dylib"' -DDOOMVK_VERSION="\"$VERSION\"")
 # metalfx.m: MetalFX upscaling (DOOMVK_METALFX=1)
 MFX=(metalfx.m -fobjc-arc -framework Metal -framework MetalFX -framework QuartzCore -framework AppKit -framework Foundation)
 
@@ -36,7 +38,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleIdentifier</key><string>local.doomvk.installer</string>
   <key>CFBundleExecutable</key><string>Install Game Fixes</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.7</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict></plist>
 EOF
