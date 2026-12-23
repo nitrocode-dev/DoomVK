@@ -75,6 +75,14 @@ void mfx_destroy(void *ctx) {
     free(m);
 }
 
+// Physical pixels per point on the game's screen: drawing more than this is wasted (CrossOver's High Resolution Mode
+// already renders at it).
+double mfx_screen_scale(void *layer_or_view) {
+    id obj = (__bridge id)layer_or_view;
+    NSScreen *s = [obj isKindOfClass:[NSView class]] ? ((NSView *)obj).window.screen : nil;
+    return (s ?: NSScreen.mainScreen).backingScaleFactor;
+}
+
 // Sets the CAMetalLayer's contentsScale (the surface is a layer or a view holding one); returns the old one, 0 if none.
 double mfx_layer_scale(void *layer_or_view, double scale) {
     id obj = (__bridge id)layer_or_view;

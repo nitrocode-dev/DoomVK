@@ -478,10 +478,14 @@ void *mfx_create(void *dev, void *const *src, uint32_t n, void *dst, uint32_t in
 int mfx_encode(void *ctx, uint32_t slot, void *event, uint64_t wait, uint64_t signal);
 void mfx_destroy(void *ctx);
 double mfx_layer_scale(void *layer_or_view, double scale);
+double mfx_screen_scale(void *layer_or_view);
 void hud_show_fps(double fps);  // metalfx.m: on-screen FPS counter
 
 static int mfx_on(void) { static int on = -1; if (on < 0) { const char *v = getenv("DOOMVK_METALFX"); on = v && atoi(v); } return on; }
 static double mfx_out(void) { const char *v = getenv("DOOMVK_METALFX_OUT"); double s = v ? atof(v) : 2.0; return s < 1 ? 1 : s > 3 ? 3 : s; }
+
+// Upscale factor, limited so the output never exceeds the screen's real pixels; 1 or less means don't upscale.
+static double mfx_factor(double want, double layer, double screen) { return want * layer > screen ? screen / layer : want; }
 
 #define MFX_RING 4
 typedef struct {
@@ -700,6 +704,12 @@ static int mfx_create_swapchain(VkDevice d, VkSwapchainCreateInfoKHR *copy, cons
     if (si < 0 || !layer || !mfx_layer_scale(layer, 0)) { fprintf(stderr, "doomvk: metalfx off: unknown surface layer\n"); return 0; }
     // A drawable bigger than the layer's own size: raise contentsScale so the layer expects it (else out-of-date).
     double base = mfx_surfaces[si].scale == 1 ? mfx_layer_scale(layer, 0) : mfx_layer_scale(layer, 0) / mfx_surfaces[si].scale;
+    k = mfx_factor(k, base, mfx_screen_scale(layer));
+    if (k <= 1.01) {
+        mfx_layer_scale(layer, base), mfx_surfaces[si].scale = 1;
+        fprintf(stderr, "doomvk: metalfx off: %ux%u already fills the screen's pixels\n", copy->imageExtent.width, copy->imageExtent.height);
+        return 0;
+    }
     mfx_layer_scale(layer, base * k);
     mfx_surfaces[si].scale = k;
     VkSurfaceCapabilitiesKHR caps;
@@ -748,12 +758,15 @@ static VkResult mfx_acquire(VSwap *v, VkSemaphore s, VkFence f, uint32_t *idx) {
 static VkResult mfx_present(VkQueue q, const VkPresentInfoKHR *pi, VSwap *v) {
     uint64_t n = mfx_frame++, b = 3 * n;
     uint32_t slot = pi->pImageIndices[0];
-    // 1. game's frame done -> timeline b+1
+    // 1. game's frame done -> timeline b+1. Also waits for b, the previous frame's copy: all frames share v->up.
     VkPipelineStageFlags st[16];
-    for (uint32_t i = 0; i < pi->waitSemaphoreCount && i < 16; i++) st[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSemaphore ws1[16];
     uint64_t sig1 = b + 1, w0[16] = {0};
-    VkTimelineSemaphoreSubmitInfo t1 = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL, pi->waitSemaphoreCount < 16 ? pi->waitSemaphoreCount : 16, w0, 1, &sig1};
-    VkSubmitInfo s1 = {VK_STRUCTURE_TYPE_SUBMIT_INFO, &t1, t1.waitSemaphoreValueCount, pi->pWaitSemaphores, st, 0, NULL, 1, &mfx_tl};
+    uint32_t nw = pi->waitSemaphoreCount < 15 ? pi->waitSemaphoreCount : 15;
+    for (uint32_t i = 0; i < nw; i++) ws1[i] = pi->pWaitSemaphores[i], st[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    ws1[nw] = mfx_tl, w0[nw] = b, st[nw++] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkTimelineSemaphoreSubmitInfo t1 = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL, nw, w0, 1, &sig1};
+    VkSubmitInfo s1 = {VK_STRUCTURE_TYPE_SUBMIT_INFO, &t1, nw, ws1, st, 0, NULL, 1, &mfx_tl};
     r_submit(q, 1, &s1, VK_NULL_HANDLE);
     // 2. MetalFX on our own Metal queue: waits b+1, signals b+2
     mfx_encode(v->mfx, slot, mfx_event, b + 1, b + 2);
@@ -1353,17 +1366,22 @@ static void track_bind(uint64_t obj, VkDeviceMemory mem) {
     if (b && m) b->v = (uint64_t)mem, m->v++;
     pthread_mutex_unlock(&mem_lock);
 }
-static void track_destroy(VkDevice d, uint64_t obj) {  // call after the object is destroyed
-    VkDeviceMemory free_now = VK_NULL_HANDLE;
+// Two steps around the real destroy: once that returns, another thread may already have bound a new object with the same handle.
+static uint64_t track_unbind(uint64_t obj) {  // before the destroy: forget the binding, return its memory (0 if none)
     pthread_mutex_lock(&mem_lock);
     kv *b = obj ? kv_get(bound, obj, 0) : NULL;
-    if (b) {
-        kv *m = kv_get(memrefs, b->v, 0);
-        kv_del(bound, b);
-        if (m && (--m->v & ~FREED) == 0) {
-            if (m->v & FREED) free_now = (VkDeviceMemory)m->k;
-            kv_del(memrefs, m);
-        }
+    uint64_t mem = b ? b->v : 0;
+    if (b) kv_del(bound, b);
+    pthread_mutex_unlock(&mem_lock);
+    return mem;
+}
+static void track_release(VkDevice d, uint64_t mem) {  // after the destroy: drop the reference, free if the game already did
+    VkDeviceMemory free_now = VK_NULL_HANDLE;
+    pthread_mutex_lock(&mem_lock);
+    kv *m = mem ? kv_get(memrefs, mem, 0) : NULL;
+    if (m && (--m->v & ~FREED) == 0) {
+        if (m->v & FREED) free_now = (VkDeviceMemory)m->k;
+        kv_del(memrefs, m);
     }
     pthread_mutex_unlock(&mem_lock);
     // shortcut: the deferred free passes no allocator; winevulkan never hands app allocators to the host driver.
@@ -1406,16 +1424,18 @@ static VkResult VKAPI_CALL h_bindbuf2(VkDevice d, uint32_t n, const VkBindBuffer
 }
 static PFN_vkDestroyBuffer r_destroybuf;
 static void VKAPI_CALL h_destroybuf(VkDevice d, VkBuffer buf, const VkAllocationCallbacks *a) {
+    uint64_t mem = track_unbind((uint64_t)buf);
     r_destroybuf(d, buf, a);
-    track_destroy(d, (uint64_t)buf);
+    track_release(d, mem);
 }
 static PFN_vkDestroyImage r_destroyimg;
 static void VKAPI_CALL h_destroyimg(VkDevice d, VkImage img, const VkAllocationCallbacks *a) {
     pthread_mutex_lock(&rt_lock);
     for (int i = 0; i < MAX_RT; i++) if (rts[i].img == img) rts[i].img = VK_NULL_HANDLE;
     pthread_mutex_unlock(&rt_lock);
+    uint64_t mem = track_unbind((uint64_t)img);
     r_destroyimg(d, img, a);
-    track_destroy(d, (uint64_t)img);
+    track_release(d, mem);
 }
 
 // Command counters (diagnostics): how much each frame actually draws.
@@ -1599,6 +1619,7 @@ int main(void) {
     req.wideLines = req.geometryShader = req.shaderCullDistance = VK_TRUE;
     mask_features(&req, &sup);
     assert(req.wideLines && !req.geometryShader && !req.shaderCullDistance);
+    assert(mfx_factor(2, 1, 2) == 2 && mfx_factor(2, 2, 2) == 1 && mfx_factor(2, 1, 1) == 1);  // Retina, High Resolution Mode, 1x screen
     VkPhysicalDeviceSubgroupProperties sg = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
     sg.supportedStages = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
     VkPhysicalDeviceProperties2 p = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sg};
@@ -1678,8 +1699,12 @@ int main(void) {
         track_bind(0x1000, (VkDeviceMemory)0x9000), track_bind(0x2000, (VkDeviceMemory)0x9000);
         h_freemem(NULL, (VkDeviceMemory)0x9000, NULL);
         assert(fake_freed == 0);
-        track_destroy(NULL, 0x1000); assert(fake_freed == 0);
-        track_destroy(NULL, 0x2000); assert(fake_freed == 0x9000);
+        track_release(NULL, track_unbind(0x1000)); assert(fake_freed == 0);
+        uint64_t m2 = track_unbind(0x2000);
+        track_bind(0x2000, (VkDeviceMemory)0xA000);  // another thread reuses the handle while the old object is being destroyed
+        track_release(NULL, m2); assert(fake_freed == 0x9000);
+        assert(kv_get(bound, 0x2000, 0)->v == 0xA000 && kv_get(memrefs, 0xA000, 0)->v == 1);
+        track_release(NULL, track_unbind(0x2000)); assert(!kv_get(memrefs, 0xA000, 0));
         assert(!kv_get(memrefs, 0x9000, 0) && !kv_get(bound, 0x1000, 0));
         fake_freed = 0; h_freemem(NULL, (VkDeviceMemory)0x7000, NULL); assert(fake_freed == 0x7000);  // untracked: freed at once
         uint64_t ks[64]; int nk = 0;  // keys sharing one home slot, delete from the middle, the rest stay findable

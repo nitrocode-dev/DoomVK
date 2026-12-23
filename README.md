@@ -45,7 +45,8 @@ Each game's log is in `~/Library/Logs` (`doom-eternal.log`, `detroit.log`), with
   that forces it (backup kept as `DetroitBecomeHuman.exe.before-dof-fix`; re-applied after Steam restores the exe).
 - **MetalFX upscaling** (`DOOMVK_METALFX=1`, idea and approach from RisenSamurai's MIT-licensed layer): the game draws
   at its own resolution and Apple's MetalFX spatial scaler upscales each frame to the Retina size
-  (`DOOMVK_METALFX_OUT`, default 2x) instead of macOS stretching it.
+  (`DOOMVK_METALFX_OUT`, default 2x, never past the screen's real pixels) instead of macOS stretching it.
+  On for DOOM Eternal; off by default for Detroit, whose gameplay isn't tested with it yet.
 - **Apps**: the game apps declare microphone and camera usage texts; without them macOS kills a Wine game that
   touches either.
 
