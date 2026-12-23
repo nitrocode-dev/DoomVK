@@ -2,7 +2,7 @@
 
 Fixes that make **DOOM Eternal** and **Detroit: Become Human** (Steam, Windows versions) run well on Apple
 Silicon Macs through **CrossOver**. Measured on an M3 Pro, macOS 26: DOOM Eternal 120 fps in the menu,
-Detroit a steady 60 fps in gameplay.
+Detroit a steady 60 fps in its first chapter. [Before and after](#performance).
 
 ## Use
 
@@ -21,6 +21,37 @@ For Detroit, allow the two prompts on its first launch (control System Events, A
 presses OK on the game's "graphics card not officially supported" box, which otherwise appears every launch.
 Each game's log is in `~/Library/Logs` (`doom-eternal.log`, `detroit.log`), with a `doomvk: NN fps` line every 5 s.
 
+## Performance
+
+Measured on one Mac: M3 Pro, 18 GB, macOS 26, CrossOver 26.3. Other Macs will differ.
+
+| DOOM Eternal | Before | After |
+|---|---|---|
+| Starting the game | refuses to start | starts |
+| Main menu | 4 fps when first running | **120 fps** (the screen's limit; about 166 fps uncapped) |
+| Gameplay, 3456x1948 | not playable | about 48 fps on average, lows of 34 |
+| Flicker | whole screen, HUD and objects | gone |
+
+| Detroit: Become Human | Before | After |
+|---|---|---|
+| Picture | black screen | works |
+| Gameplay (first chapter, 1728x1117) | 50 to 52 fps on Ultra, once it ran | **59 to 60 fps** with the tuned settings |
+| Memory after the first shader compile | 14 GB | **about 6 GB** (about 3 GB on later starts) |
+| Speed right after that compile | 5 fps | **56 fps** |
+| Shader compile | 6 to 10 minutes on every start | first start only |
+
+Which DOOM fix gave what, in the menu:
+
+| Step | fps |
+|---|---|
+| Bigger descriptor pools with overflow | 2 to 4 |
+| GPU memory in Metal heaps (`MVK_CONFIG_USE_MTLHEAP=1`) | 18 |
+| Recording Metal commands on the game's threads (later turned off: it caused the flicker) | 49 |
+| MoltenVK 1.4.2 instead of 1.2.10 | about 166, now capped at 120 by vsync |
+
+Known problems: in at least one DOOM level a flat, mirror-like sheet can cover a room and move with you. A reported
+Detroit freeze in chapter 1 may be fixed by the memory change in v1.4, but that isn't confirmed.
+
 ## What it fixes
 
 - **A Vulkan shim (`doomvk.c`) between the game and MoltenVK.** CrossOver loads it through `CX_LIBVULKAN`
@@ -33,6 +64,8 @@ Each game's log is in `~/Library/Logs` (`doom-eternal.log`, `detroit.log`), with
     pipeline cache (MoltenVK's cache can hand back a shader converted for another vertex layout);
   - gives Detroit a placeholder pipeline cache when MoltenVK's grows past 1 GiB (2.2 GB here). The game can't save
     one that big, so without this it recompiles its shaders for 6 minutes on every launch;
+  - skips merging Detroit's compile caches when the result would be too big to save (a 25 s stall and 8 GB of memory);
+  - logs freezes: what the game was waiting for and how much memory it used;
   - defers `vkFreeMemory` until the images and buffers bound to that memory are gone (MoltenVK 1.4.2 aborts
     otherwise);
   - presents with vsync (no flicker; `DOOMVK_VSYNC`) and can cap the frame rate (`DOOMVK_FPS_CAP`).
@@ -41,6 +74,7 @@ Each game's log is in `~/Library/Logs` (`doom-eternal.log`, `detroit.log`), with
 - **Launch** (`installer/play.zsh`): starts Steam if needed, runs DOOM windowed past its launcher (which hangs under
   Wine), runs Detroit from its own folder (it opens its data relative to the current folder), writes
   `steam_appid.txt`, and turns the bottle's Retina mode off so the game window fills the screen.
+- **Detroit's compiled shaders**: the launcher keeps a backup and puts it back if a crash or force quit loses them.
 - **Detroit settings**: until its first-run setup is finished, Detroit resets to auto-detected settings (30 fps cap,
   double resolution, Ultra). The launcher then puts back the ones that hold 60: screen resolution, 60 fps limit,
   and shadows, volumetric lighting, reflections and motion blur on Medium (`detroit-GraphicOptions.JSON.tuned`).
