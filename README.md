@@ -12,7 +12,12 @@ Detroit a steady 60 fps in its first chapter. [Before and after](#performance).
    Spotlight app per game in `~/Applications`.
 3. Move the installer to the Trash. Open the games from Spotlight.
 
-The installer isn't notarized: if macOS refuses to open it, right-click it and choose Open.
+The installer isn't notarized, so macOS blocks it at first: try to open it once, then go to System Settings → Privacy &
+Security, scroll down and click **Open Anyway**. (On macOS 14 and older, right-click it and choose Open.)
+
+**Updating:** close the games, then download and open the new installer. It replaces the fixes and keeps the settings you
+changed in `doom.env` and `detroit.env`. Games, saves and compiled shaders aren't touched.
+
 **Detroit, first time only:** let the shader compile finish (6 to 10 minutes, window in front), go through the
 language/brightness setup, then quit and open it again before you play. That second start gets the 60 fps settings and
 uses far less memory. Later starts skip the compile.

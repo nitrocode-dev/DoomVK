@@ -47,6 +47,42 @@ func copy(_ from: String, _ to: String) throws {
   try fm.copyItem(atPath: from, toPath: to)
 }
 
+// MARK: keep the user's settings on an update
+
+// KEY=VALUE lines of a .env file, without comments.
+func envValues(_ text: String) -> [String: String] {
+  var out: [String: String] = [:]
+  for line in text.split(separator: "\n") where !line.hasPrefix("#") {
+    guard let eq = line.firstIndex(of: "=") else { continue }
+    let value = line[line.index(after: eq)...].prefix { $0 != "#" }
+    out[line[..<eq].trimmingCharacters(in: .whitespaces)] = value.trimmingCharacters(in: .whitespaces)
+  }
+  return out
+}
+// The new version's file, with every value the user changed from the defaults they had (`base`) put back.
+func mergeEnv(new: String, user: String, base: [String: String]) -> String {
+  let mine = envValues(user).filter { base[$0.key] != $0.value }
+  var left = mine
+  var lines = new.components(separatedBy: "\n").map { line -> String in
+    guard !line.hasPrefix("#"), let eq = line.firstIndex(of: "="), let v = left.removeValue(forKey: String(line[..<eq])) else { return line }
+    let comment = line.firstIndex(of: "#").map { "  " + line[$0...] } ?? ""
+    return line[...eq] + v + comment
+  }
+  if !left.isEmpty {
+    if lines.last == "" { lines.removeLast() }
+    lines += left.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" } + [""]
+  }
+  return lines.joined(separator: "\n")
+}
+if CommandLine.arguments.contains("--self-test") {
+  let new = "# HUD=9\nA=1  # one\nHUD=0\nFX=0\n", base = ["A": "1", "HUD": "0", "FX": "1", "GONE": "5"]
+  precondition(mergeEnv(new: new, user: "A=1\nHUD=0\nFX=1\nGONE=5\n", base: base) == new)  // untouched: gets the new defaults
+  precondition(mergeEnv(new: new, user: "A=2 # x\nHUD=1\nFX=1\n", base: base) == "# HUD=9\nA=2  # one\nHUD=1\nFX=0\n")
+  precondition(mergeEnv(new: new, user: "HUD=0\nMINE=a=b\n", base: base) == new + "MINE=a=b\n")  // a setting they added
+  print("installer self-test ok")
+  exit(0)
+}
+
 // MARK: find CrossOver, the bottle and the games
 
 guard let cxApp = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.codeweavers.CrossOver") else {
@@ -85,16 +121,28 @@ guard let best = bottles.max(by: { $0.found.count < $1.found.count }) else {
 }
 let bottle = best.name, bottlePath = bottlesDir + "/" + bottle, found = best.found
 
+let update = fm.fileExists(atPath: support + "/config.sh")
 let list = found.map { "• " + $0.game.name }.joined(separator: "\n")
 guard ask("Install the game fixes?", "Found in the CrossOver bottle \"\(bottle)\":\n\(list)\n\n"
   + "This installs the graphics fixes and a Spotlight app for each game. Your games and saves are not changed, "
-  + "except Detroit's graphics settings, which are set for a steady 60 fps.", ["Install", "Cancel"]) else { exit(0) }
+  + "except Detroit's graphics settings, which are set for a steady 60 fps."
+  + (update ? "\n\nThis updates the fixes you already have. Settings you changed in doom.env and detroit.env are kept." : ""), ["Install", "Cancel"]) else { exit(0) }
 
 // MARK: install the shim, settings and launcher
 
 do {
   for d in ["", "/mvk", "/cx"] { try fm.createDirectory(atPath: support + d, withIntermediateDirectories: true) }
-  for f in ["play.zsh", "doom.env", "detroit.env"] { try copy(res + "/" + f, support + "/" + f) }
+  try copy(res + "/play.zsh", support + "/play.zsh")
+  for f in ["doom.env", "detroit.env"] {
+    let to = support + "/" + f, new = try String(contentsOfFile: res + "/" + f, encoding: .utf8)
+    // The defaults this user started from. v1.4 and older didn't save them; only Detroit's MetalFX default differed.
+    var base = envValues(new)
+    if let saved = try? String(contentsOfFile: to + ".default", encoding: .utf8) { base = envValues(saved) }
+    else if f == "detroit.env" { base["DOOMVK_METALFX"] = "1" }
+    let old = try? String(contentsOfFile: to, encoding: .utf8)
+    try (old.map { mergeEnv(new: new, user: $0, base: base) } ?? new).write(toFile: to, atomically: true, encoding: .utf8)
+    try new.write(toFile: to + ".default", atomically: true, encoding: .utf8)
+  }
   // One shim build serves both MoltenVKs: it loads whichever libMoltenVK.dylib sits next to it.
   try copy(res + "/libDoomVK.dylib", support + "/mvk/libDoomVK.dylib")
   try copy(res + "/libMoltenVK.dylib", support + "/mvk/libMoltenVK.dylib")
@@ -123,8 +171,9 @@ for f in found where !fm.fileExists(atPath: f.macDir + "/steam_appid.txt") {
   try? f.game.appid.write(toFile: f.macDir + "/steam_appid.txt", atomically: true, encoding: .utf8)
 }
 // Retina mode off: the game window then fills the screen at the screen's own size (the tuned Detroit settings assume it).
+// Only on the first install, so an update doesn't undo the user's own choice.
 let userReg = (try? String(contentsOfFile: bottlePath + "/user.reg", encoding: .utf8)) ?? ""
-if !userReg.contains("\"RetinaMode\"=\"n\"") {
+if !update && !userReg.contains("\"RetinaMode\"=\"n\"") {
   run(wine, ["--bottle", bottle, "reg", "add", "HKCU\\Software\\Wine\\Mac Driver", "/v", "RetinaMode", "/d", "n", "/f"])
 }
 

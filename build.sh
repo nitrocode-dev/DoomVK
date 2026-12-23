@@ -25,6 +25,7 @@ clang -O2 -Wall -arch arm64 -arch x86_64 installer/stub.c -o "$R/stub"
 for a in arm64 x86_64; do
   swiftc -O -target $a-apple-macos13 installer/Installer.swift -o "dist/installer-$a"
 done
+"dist/installer-$(uname -m)" --self-test
 lipo -create dist/installer-arm64 dist/installer-x86_64 -output "$APP/Contents/MacOS/Install Game Fixes"
 rm dist/installer-arm64 dist/installer-x86_64
 cat > "$APP/Contents/Info.plist" <<EOF
@@ -35,7 +36,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleIdentifier</key><string>local.doomvk.installer</string>
   <key>CFBundleExecutable</key><string>Install Game Fixes</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>1.5</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict></plist>
 EOF
