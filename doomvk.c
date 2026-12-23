@@ -16,6 +16,9 @@
 #include <unistd.h>
 #include <signal.h>
 #include <execinfo.h>
+#include <libproc.h>
+#include <sys/resource.h>
+#include <sys/sysctl.h>
 
 #ifndef REAL_MVK  // set by build.sh
 #define REAL_MVK "@rpath/libMoltenVK.dylib"
@@ -264,7 +267,8 @@ static int inflight_enter(const char *name) {
     for (int i = 0; i < 64; i++) {
         const char *z = NULL;
         if (__atomic_compare_exchange_n(&inflight[i].name, &z, name, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            inflight[i].start = now_ns(), inflight[i].reported = 0;
+            inflight[i].reported = 0;
+            __atomic_store_n(&inflight[i].start, now_ns(), __ATOMIC_RELEASE);
             return i;
         }
     }
@@ -273,26 +277,43 @@ static int inflight_enter(const char *name) {
 static void inflight_leave(int i) {
     if (i < 0) return;
     if (inflight[i].reported) fprintf(stderr, "doomvk: watchdog: %s returned after %.1f s\n", inflight[i].name, (now_ns() - inflight[i].start) / 1e9);
+    __atomic_store_n(&inflight[i].start, 0, __ATOMIC_RELEASE);  // so a reused slot never shows the old start time
     __atomic_store_n(&inflight[i].name, NULL, __ATOMIC_RELEASE);
 }
+static uint64_t last_present;  // set by hook_present; 0 until the first frame
+static uint64_t footprint_mb(void) {
+    struct rusage_info_v4 ri;
+    return proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ri) ? 0 : ri.ri_phys_footprint >> 20;
+}
+// Always on: when the picture stops, a user's log then says what the game was waiting for and how much memory it had.
 static void *watchdog(void *arg) {
     (void)arg;
+    uint64_t frozen = 0;  // last_present of the freeze already reported
     for (;;) {
-        sleep(5);
-        uint64_t t = now_ns();
+        sleep(1);
+        uint64_t t = now_ns(), lp = __atomic_load_n(&last_present, __ATOMIC_RELAXED);
+        if (frozen && lp != frozen) fprintf(stderr, "doomvk: freeze: frames again after %.0f s\n", (lp - frozen) / 1e9), frozen = 0;
+        if (lp && !frozen && t > lp && t - lp > 5000000000ull) {
+            int lvl = 0; size_t sz = sizeof lvl;
+            sysctlbyname("kern.memorystatus_vm_pressure_level", &lvl, &sz, NULL, 0);  // 1 normal, 2 warning, 4 critical
+            frozen = lp;
+            fprintf(stderr, "doomvk: freeze: no new frame for 5 s, game uses %llu MB, memory pressure %d, pipelines built since the last report %llu\n",
+                    (unsigned long long)footprint_mb(), lvl, (unsigned long long)(__atomic_load_n(&stat_calls[S_GFXPIPE], __ATOMIC_RELAXED) + __atomic_load_n(&stat_calls[S_COMPPIPE], __ATOMIC_RELAXED)));
+        }
         for (int i = 0; i < 64; i++) {
             const char *n = __atomic_load_n(&inflight[i].name, __ATOMIC_ACQUIRE);
-            if (n && !inflight[i].reported && t - inflight[i].start > 5000000000ull)
-                inflight[i].reported = 1, fprintf(stderr, "doomvk: watchdog: %s blocked for %.1f s\n", n, (t - inflight[i].start) / 1e9);
+            uint64_t st = __atomic_load_n(&inflight[i].start, __ATOMIC_ACQUIRE);
+            if (n && st && !inflight[i].reported && t > st && t - st > 5000000000ull)
+                inflight[i].reported = 1, fprintf(stderr, "doomvk: watchdog: %s blocked for %.1f s\n", n, (t - st) / 1e9);
         }
     }
     return NULL;
 }
 static void watchdog_start(void) {
     static int started;
-    const char *v = getenv("DOOMVK_PROBE");
-    if (!v || !atoi(v) || __atomic_exchange_n(&started, 1, __ATOMIC_RELAXED)) return;
-    pthread_t th; pthread_create(&th, NULL, watchdog, NULL); pthread_detach(th);
+    if (__atomic_exchange_n(&started, 1, __ATOMIC_RELAXED)) return;
+    pthread_t th;
+    if (!pthread_create(&th, NULL, watchdog, NULL)) pthread_detach(th);
 }
 #define TIMED(i, call) ({ int _w = inflight_enter(stat_name[i]); uint64_t _t = now_ns(); VkResult _r = (call); stat_add(i, _t); inflight_leave(_w); _r; })
 
@@ -836,6 +857,7 @@ static VkResult VKAPI_CALL hook_present(VkQueue q, const VkPresentInfoKHR *pi) {
         if (w) { struct timespec ts = {(time_t)(w / 1000000000ull), (long)(w % 1000000000ull)}; nanosleep(&ts, NULL); }
     }
     uint64_t now = now_ns();
+    __atomic_store_n(&last_present, now, __ATOMIC_RELAXED);
     if (!t0) t0 = now;
     static int hud = -1;  // FPS counter, refreshed twice a second
     static uint32_t hud_frames;
@@ -1115,11 +1137,17 @@ done:
     return out;
 }
 
-// Vertex shader SPIR-V by module handle (open addressing; key 1 = deleted).
+// Vertex shader SPIR-V by module handle (open addressing, deletion by backward shift).
 #define MOD_CAP (1u << 17)
 static struct { VkShaderModule key; uint32_t *code; size_t n; } mods[MOD_CAP];
 static pthread_mutex_t mod_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t mod_hash(VkShaderModule m) { return (uint32_t)(((uint64_t)(uintptr_t)m >> 4) * 0x9E3779B97F4A7C15ull >> 47) & (MOD_CAP - 1); }
+static void mod_del(uint32_t i) {  // call with mod_lock held
+    free(mods[i].code);
+    for (uint32_t j = (i + 1) & (MOD_CAP - 1); mods[j].key; j = (j + 1) & (MOD_CAP - 1))
+        if (((j - mod_hash(mods[j].key)) & (MOD_CAP - 1)) >= ((j - i) & (MOD_CAP - 1))) mods[i] = mods[j], i = j;
+    mods[i].key = VK_NULL_HANDLE, mods[i].code = NULL;
+}
 static int spv_is_vertex(const uint32_t *c, size_t n) {
     if (n < 5 || c[0] != 0x07230203) return 0;
     for (size_t o = 5; o < n && (c[o] >> 16); o += c[o] >> 16)
@@ -1138,8 +1166,8 @@ static VkResult VKAPI_CALL h_cmod(VkDevice d, const VkShaderModuleCreateInfo *ci
             memcpy(copy, ci->pCode, ci->codeSize);
             pthread_mutex_lock(&mod_lock);
             uint32_t h = mod_hash(*m), i = 0;
-            while (i < MOD_CAP && mods[h].key && mods[h].key != (VkShaderModule)1) h = (h + 1) & (MOD_CAP - 1), i++;
-            if (i < MOD_CAP) mods[h].key = *m, mods[h].code = copy, mods[h].n = n, copy = NULL;
+            while (i < MOD_CAP && mods[h].key) h = (h + 1) & (MOD_CAP - 1), i++;
+            if (i < MOD_CAP - 1) mods[h].key = *m, mods[h].code = copy, mods[h].n = n, copy = NULL;
             pthread_mutex_unlock(&mod_lock);
             free(copy);
         }
@@ -1151,7 +1179,7 @@ static void VKAPI_CALL h_dmod(VkDevice d, VkShaderModule m, const VkAllocationCa
     if (m && vfix_on()) {
         pthread_mutex_lock(&mod_lock);
         for (uint32_t h = mod_hash(m), i = 0; i < MOD_CAP && mods[h].key; h = (h + 1) & (MOD_CAP - 1), i++)
-            if (mods[h].key == m) { free(mods[h].code); mods[h].key = (VkShaderModule)1, mods[h].code = NULL; break; }
+            if (mods[h].key == m) { mod_del(h); break; }
         pthread_mutex_unlock(&mod_lock);
     }
     r_dmod(d, m, a);
@@ -1273,20 +1301,26 @@ static PFN_vkGetPipelineCacheData r_pcdata;
 #define FAKE_CACHE_TAG "DOOMVK placeholder pipeline cache"
 #define FAKE_CACHE_SIZE (32 + 4096)
 static VkPipelineCache big_caches[16];
+#define BIG_CACHE (1ull << 30)
+static void big_cache_swap(VkPipelineCache from, VkPipelineCache to) {  // (NULL, c) marks c as big, (c, NULL) unmarks it
+    for (int i = 0; i < 16; i++) {
+        VkPipelineCache z = from;
+        if (__atomic_compare_exchange_n(&big_caches[i], &z, to, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) break;
+    }
+}
 static VkResult VKAPI_CALL h_pcdata(VkDevice d, VkPipelineCache c, size_t *size, void *data) {
     int big = 0;
     for (int i = 0; i < 16; i++) big |= __atomic_load_n(&big_caches[i], __ATOMIC_RELAXED) == c;
     if (!big) {
         size_t real = 0;
+        uint64_t t = now_ns();
         VkResult r = r_pcdata(d, c, &real, NULL);
-        if (r == VK_SUCCESS && real > (1ull << 30)) {
+        if (now_ns() - t > 100000000ull) fprintf(stderr, "doomvk: pipeline cache size query took %.1f s (%zu MB)\n", (now_ns() - t) / 1e9, real >> 20);
+        if (r == VK_SUCCESS && real > BIG_CACHE) {
             fprintf(stderr, "doomvk: pipeline cache is %zu bytes, giving the game a placeholder instead\n", real);
-            for (int i = 0; i < 16; i++) {
-                VkPipelineCache z = VK_NULL_HANDLE;
-                if (__atomic_compare_exchange_n(&big_caches[i], &z, c, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) break;
-            }
+            big_cache_swap(VK_NULL_HANDLE, c);
             big = 1;
-        }
+        } else if (!data) { *size = real; return r; }  // walking the whole cache is slow: don't ask twice
     }
     if (!big) return r_pcdata(d, c, size, data);
     // The game saves only once the cache passes some size, so grow the placeholder 1 MB per size query
@@ -1313,13 +1347,22 @@ static VkResult VKAPI_CALL h_pcdata(VkDevice d, VkPipelineCache c, size_t *size,
 static PFN_vkMergePipelineCaches r_pcmerge;
 static VkResult VKAPI_CALL h_pcmerge(VkDevice d, VkPipelineCache dst, uint32_t n, const VkPipelineCache *src) {
     uint64_t t = now_ns();
+    // Detroit merges its 12 compile caches after the first-run compile: 25 s, and about 5 GB more memory that it keeps
+    // (14 GB in all), for a cache too big to save. A merge is only a hint, so skip it when the result would be that big.
+    size_t total = 0;
+    for (uint32_t i = 0; i < n; i++) { size_t one = 0; if (r_pcdata(d, src[i], &one, NULL) == VK_SUCCESS) total += one; }
+    if (total > BIG_CACHE) {
+        big_cache_swap(VK_NULL_HANDLE, dst);
+        fprintf(stderr, "doomvk: skipped merging %u pipeline caches (%zu MB, too big to save)\n", n, total >> 20);
+        return VK_SUCCESS;
+    }
     VkResult r = r_pcmerge(d, dst, n, src);
     fprintf(stderr, "doomvk: vkMergePipelineCaches(%u) -> %d, %.1f s\n", n, r, (now_ns() - t) / 1e9);
     return r;
 }
 static PFN_vkDestroyPipelineCache r_pcdestroy;
 static void VKAPI_CALL h_pcdestroy(VkDevice d, VkPipelineCache c, const VkAllocationCallbacks *a) {
-    fprintf(stderr, "doomvk: vkDestroyPipelineCache\n");
+    if (c) big_cache_swap(c, VK_NULL_HANDLE);  // the handle may be reused
     r_pcdestroy(d, c, a);
 }
 static PFN_vkCreatePipelineCache r_pccreate;
@@ -1613,6 +1656,10 @@ static VkResult VKAPI_CALL fake_alloc(VkDevice d, const VkDescriptorSetAllocateI
 }
 static VkResult VKAPI_CALL fake_reset(VkDevice d, VkDescriptorPool p, VkDescriptorPoolResetFlags f) { resets++; return VK_SUCCESS; }
 static void VKAPI_CALL fake_destroy(VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) { destroys++; }
+static size_t fake_cache_size; static int fake_merges;
+static VkResult VKAPI_CALL fake_pcdata(VkDevice d, VkPipelineCache c, size_t *n, void *p) { (void)d, (void)c, (void)p; *n = fake_cache_size; return VK_SUCCESS; }
+static VkResult VKAPI_CALL fake_pcmerge(VkDevice d, VkPipelineCache c, uint32_t n, const VkPipelineCache *s) { (void)d, (void)c, (void)n, (void)s; fake_merges++; return VK_SUCCESS; }
+static void VKAPI_CALL fake_pcdestroy(VkDevice d, VkPipelineCache c, const VkAllocationCallbacks *a) { (void)d, (void)c, (void)a; }
 int main(void) {
     VkPhysicalDeviceFeatures sup = {0}, req = {0};
     sup.wideLines = VK_TRUE;
@@ -1693,6 +1740,25 @@ int main(void) {
         }
         assert(var8 && ptr && null && !deco8 && !in_iface);
         free(o);
+    }
+    {   // cache merge: skipped (and marked big) only above BIG_CACHE; the mark goes with the handle
+        VkPipelineCache src[3] = {(VkPipelineCache)0x10, (VkPipelineCache)0x20, (VkPipelineCache)0x30}, dst = (VkPipelineCache)0x40;
+        r_pcdata = fake_pcdata, r_pcmerge = fake_pcmerge, r_pcdestroy = fake_pcdestroy;
+        fake_cache_size = BIG_CACHE / 4;
+        assert(h_pcmerge(NULL, dst, 3, src) == VK_SUCCESS && fake_merges == 1 && big_caches[0] == NULL);
+        fake_cache_size = BIG_CACHE / 2;
+        assert(h_pcmerge(NULL, dst, 3, src) == VK_SUCCESS && fake_merges == 1 && big_caches[0] == dst);
+        h_pcdestroy(NULL, dst, NULL); assert(big_caches[0] == NULL);
+    }
+    {   // shader module table: handles sharing a home slot, delete from the middle, the rest stay findable, nothing left behind
+        VkShaderModule ms[32]; int nm = 0;
+        for (uint64_t k = 16; nm < 32; k += 16) if (mod_hash((VkShaderModule)k) == mod_hash((VkShaderModule)16)) ms[nm++] = (VkShaderModule)k;
+        for (int i = 0; i < nm; i++) { uint32_t h = mod_hash(ms[i]); while (mods[h].key) h = (h + 1) & (MOD_CAP - 1); mods[h].key = ms[i], mods[h].n = i; }
+        #define MOD_FIND(M) ({ uint32_t _h = mod_hash(M); while (mods[_h].key && mods[_h].key != (M)) _h = (_h + 1) & (MOD_CAP - 1); _h; })
+        for (int i = 0; i < nm; i += 2) mod_del(MOD_FIND(ms[i]));
+        for (int i = 0; i < nm; i++) { uint32_t h = MOD_FIND(ms[i]); assert((mods[h].key != NULL) == (i & 1) && (!(i & 1) || mods[h].n == (size_t)i)); }
+        for (int i = 1; i < nm; i += 2) mod_del(MOD_FIND(ms[i]));
+        for (uint32_t i = 0; i < MOD_CAP; i++) assert(!mods[i].key);
     }
     {   // deferred memory free: free before destroy waits; aliasing counts; colliding keys survive deletes
         r_freemem = (PFN_vkFreeMemory)fake_free_impl;

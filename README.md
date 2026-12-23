@@ -13,6 +13,10 @@ Detroit a steady 60 fps in gameplay.
 3. Move the installer to the Trash. Open the games from Spotlight.
 
 The installer isn't notarized: if macOS refuses to open it, right-click it and choose Open.
+**Detroit, first time only:** let the shader compile finish (6 to 10 minutes, window in front), go through the
+language/brightness setup, then quit and open it again before you play. That second start gets the 60 fps settings and
+uses far less memory. Later starts skip the compile.
+
 For Detroit, allow the two prompts on its first launch (control System Events, Accessibility): the app then
 presses OK on the game's "graphics card not officially supported" box, which otherwise appears every launch.
 Each game's log is in `~/Library/Logs` (`doom-eternal.log`, `detroit.log`), with a `doomvk: NN fps` line every 5 s.
@@ -21,7 +25,7 @@ Each game's log is in `~/Library/Logs` (`doom-eternal.log`, `detroit.log`), with
 
 - **A Vulkan shim (`doomvk.c`) between the game and MoltenVK.** CrossOver loads it through `CX_LIBVULKAN`
   (with the wined3d backend). It runs the games on upstream MoltenVK 1.4.2, about 3x faster than CrossOver's
-  1.2.10, and falls back to CrossOver's own MoltenVK if a game dies during startup. On top of that it:
+  1.2.10, and falls back to CrossOver's own MoltenVK if DOOM Eternal dies during startup. On top of that it:
   - reports what MoltenVK supports correctly (vertex-stage subgroups, MoltenVK #2818) and drops features that
     aren't there;
   - sizes descriptor pools so they don't run dry;
