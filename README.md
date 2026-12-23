@@ -55,7 +55,8 @@ Which DOOM fix gave what, in the menu:
 | MoltenVK 1.4.2 instead of 1.2.10 | about 166, now capped at 120 by vsync |
 
 Known problems: in at least one DOOM level a flat, mirror-like sheet can cover a room and move with you. v1.6 fixes a
-Detroit freeze caught on this Mac; whether it's the same one reported in chapter 1 isn't confirmed.
+Detroit freeze caught on this Mac: in 10 minutes of play afterwards the same shader failure came up twice and the game
+kept running. Whether it's the same freeze reported in chapter 1 isn't confirmed.
 
 ## What it fixes
 
