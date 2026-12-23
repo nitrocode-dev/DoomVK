@@ -57,9 +57,10 @@ Which DOOM fix gave what, in the menu:
 | MoltenVK 1.4.2 instead of 1.2.10 | about 166, now capped at 120 by vsync |
 
 Known problems: Detroit builds shaders when you reach a new area, so expect a short slowdown there (about 15 seconds
-here, over a minute before v1.7). Its heaviest scenes can drop to 12 to 18 fps on an M3 Pro at 3456x2234. In at least one DOOM level a flat, mirror-like sheet can cover a room and move with you. v1.6 fixes a
-Detroit freeze caught on this Mac: in 10 minutes of play afterwards the same shader failure came up twice and the game
-kept running. Whether it's the same freeze reported in chapter 1 isn't confirmed.
+here, over a minute before v1.7). Its heaviest scenes can drop to 12 to 18 fps on an M3 Pro at 3456x2234. In at least one DOOM level a flat, mirror-like sheet can cover a room and move with you.
+
+Fixed in v1.6: the Detroit freeze in the first chapter, near the fish tank. Confirmed on two Macs, an M3 Pro and an M4
+MacBook Air with 16 GB.
 
 ## What it fixes
 
