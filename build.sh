@@ -36,7 +36,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleIdentifier</key><string>local.doomvk.installer</string>
   <key>CFBundleExecutable</key><string>Install Game Fixes</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.7</string>
+  <key>CFBundleShortVersionString</key><string>1.7.1</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict></plist>
 EOF
