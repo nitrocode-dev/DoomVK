@@ -59,7 +59,7 @@ Which DOOM fix gave what, in the menu:
 Known problems: Detroit builds shaders when you reach a new area, so expect a short slowdown there (about 15 seconds
 here, over a minute before v1.7). Its heaviest scenes can drop to 12 to 18 fps on an M3 Pro at 3456x2234.
 
-Fixed in v1.9: a flat purple or mirror-like sheet across the sky or a room in some DOOM Eternal levels (seen in Exultia).
+Fixed in v1.7.1 and the v1.9 beta: a flat purple or mirror-like sheet across the sky or a room in some DOOM Eternal levels (seen in Exultia).
 
 Fixed in v1.6: the Detroit freeze in the first chapter, near the fish tank. Confirmed on two Macs, an M3 Pro and an M4
 MacBook Air with 16 GB.
