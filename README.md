@@ -57,7 +57,9 @@ Which DOOM fix gave what, in the menu:
 | MoltenVK 1.4.2 instead of 1.2.10 | about 166, now capped at 120 by vsync |
 
 Known problems: Detroit builds shaders when you reach a new area, so expect a short slowdown there (about 15 seconds
-here, over a minute before v1.7). Its heaviest scenes can drop to 12 to 18 fps on an M3 Pro at 3456x2234. In at least one DOOM level a flat, mirror-like sheet can cover a room and move with you.
+here, over a minute before v1.7). Its heaviest scenes can drop to 12 to 18 fps on an M3 Pro at 3456x2234.
+
+Fixed in v1.9: a flat purple or mirror-like sheet across the sky or a room in some DOOM Eternal levels (seen in Exultia).
 
 Fixed in v1.6: the Detroit freeze in the first chapter, near the fish tank. Confirmed on two Macs, an M3 Pro and an M4
 MacBook Air with 16 GB.
@@ -78,6 +80,8 @@ MacBook Air with 16 GB.
     threads build one shader at a time, and it held gigabytes of shader source. macOS's own shader cache still applies;
   - skips a pipeline that failed to build, and what it would draw: Detroit uses it anyway, which crashed MoltenVK and
     froze the picture for good;
+  - rewrites the shader that draws DOOM Eternal's water: it marks triangles to throw away with a position of minus
+    infinity, but Apple GPUs draw some of them stretched across the scene. NaN makes them disappear as intended;
   - logs freezes: what the game was waiting for and how much memory it used;
   - defers `vkFreeMemory` until the images and buffers bound to that memory are gone (MoltenVK 1.4.2 aborts
     otherwise);

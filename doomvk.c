@@ -1432,6 +1432,30 @@ fail:
     return NULL;
 }
 
+// ---- Triangles meant to be thrown away (Doom's water) ----------------------------------------------------
+// idTech marks the points of its water grid that hit no water with gl_Position = (0, 0, 0, -infinity). Desktop
+// GPUs drop every triangle that has such a corner; Apple's draw some of them stretched, as a purple sheet across
+// the sky. They do drop triangles with a NaN corner, so store that instead.
+// Returns malloc'd SPIR-V, or NULL if this isn't a vertex shader that stores such a constant.
+// shortcut: handles one such constant per shader (SPIR-V has no reason to repeat it), loop if a game has more
+static uint32_t *spv_nan_cull(const uint32_t *c, size_t n, size_t *out_n) {
+    if (!spv_is_vertex(c, n)) return NULL;
+    uint32_t f32 = 0, inf = 0, vec = 0, stored = 0; size_t at = 0;
+    for (size_t o = 5, len; o < n && (len = c[o] >> 16) && len <= n - o; o += len) {
+        uint32_t op = c[o] & 0xffff;
+        if (op == 22 && len >= 3 && c[o + 2] == 32) f32 = c[o + 1];                                    // OpTypeFloat
+        else if (op == 43 && len == 4 && f32 && c[o + 1] == f32 && c[o + 3] == 0xff800000) inf = c[o + 2];  // OpConstant
+        else if (op == 44 && len == 7 && inf && !vec && c[o + 6] == inf) vec = c[o + 2], at = o;      // OpConstantComposite, vec4
+        else if (op == 62 && len >= 3 && vec && c[o + 2] == vec) { stored = 1; break; }               // OpStore
+    }
+    uint32_t *out = stored ? malloc((n + 4) * 4) : NULL;
+    if (!out) return NULL;
+    uint32_t nan[4] = {4u << 16 | 43, f32, c[3], 0x7fc00000};  // new id = the old bound
+    memcpy(out, c, at * 4); memcpy(out + at, nan, sizeof nan); memcpy(out + at + 4, c + at, (n - at) * 4);
+    out[3]++; out[at + 4 + 6] = nan[2];
+    *out_n = n + 4;
+    return out;
+}
 static PFN_vkCreateShaderModule r_cmod;
 static VkResult VKAPI_CALL h_cmod(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *m) {
     size_t n = ci->codeSize / 4, fn = 0;
@@ -1441,6 +1465,12 @@ static VkResult VKAPI_CALL h_cmod(VkDevice d, const VkShaderModuleCreateInfo *ci
         const char *why;
         if ((fixed = spv_doubles_to_floats(ci->pCode, n, &fn, &why))) fci.pCode = fixed, fci.codeSize = fn * 4, n = fn, ci = &fci;
         fprintf(stderr, "doomvk: shader with doubles: %s%s\n", fixed ? "rewritten to float" : "left alone: ", fixed ? "" : why);
+    }
+    uint32_t *culled = spv_nan_cull(ci->pCode, n, &fn);
+    if (culled) {
+        free(fixed); fixed = culled;
+        fci.pCode = fixed, fci.codeSize = fn * 4, n = fn, ci = &fci;
+        fprintf(stderr, "doomvk: water shader fixed (no stretched triangles)\n");
     }
     VkResult r = r_cmod(d, ci, a, m);
     if (r == VK_SUCCESS && ((vfix_on() && spv_is_vertex(ci->pCode, n)) || (ufix_on() && spv_has_model(ci->pCode, n, 4)))) {
@@ -2070,6 +2100,19 @@ static void VKAPI_CALL fake_pcdestroy(VkDevice d, VkPipelineCache c, const VkAll
 static void VKAPI_CALL fake_dmod(VkDevice d, VkShaderModule m, const VkAllocationCallbacks *a) { (void)d, (void)m, (void)a; }
 static VkResult VKAPI_CALL fake_cmod(VkDevice d, const VkShaderModuleCreateInfo *c, const VkAllocationCallbacks *a, VkShaderModule *m) { (void)d, (void)c, (void)a; *m = (VkShaderModule)0x77777770; return VK_SUCCESS; }
 int main(void) {
+    {   // position constant (0, 0, 0, -inf) becomes (0, 0, 0, NaN), other shaders are left alone
+        uint32_t v[] = {0x07230203, 0x10300, 0, 20, 0,  5u<<16|15, 0, 1, 0x6e69616d, 0,  3u<<16|22, 2, 32,  4u<<16|23, 3, 2, 4,
+                        4u<<16|43, 2, 4, 0,  4u<<16|43, 2, 5, 0xff800000,  7u<<16|44, 3, 6, 4, 4, 4, 5,  3u<<16|62, 7, 6};
+        size_t n = sizeof v / 4, m = 0; uint32_t *o = spv_nan_cull(v, n, &m);
+        assert(o && m == n + 4 && o[3] == 21 && !memcmp(o + 5, v + 5, 20 * 4));
+        assert(o[25] == (4u<<16|43) && o[26] == 2 && o[27] == 20 && o[28] == 0x7fc00000);  // the new constant
+        assert(o[29] == v[25] && o[34] == 4 && o[35] == 20 && !memcmp(o + 36, v + 32, 3 * 4));
+        assert(!spv_nan_cull(o, m, &m)); free(o);                       // already fixed
+        for (size_t k = 0; k < n; k++) free(spv_nan_cull(v, k, &m));    // cut short: no crash
+        v[6] = 4; assert(!spv_nan_cull(v, n, &m)); v[6] = 0;            // fragment shader
+        v[34] = 5; assert(!spv_nan_cull(v, n, &m)); v[34] = 6;          // never stored
+        v[24] = 0x7f800000; assert(!spv_nan_cull(v, n, &m));            // +inf
+    }
     VkPhysicalDeviceFeatures sup = {0}, req = {0};
     sup.wideLines = VK_TRUE;
     req.wideLines = req.geometryShader = req.shaderCullDistance = VK_TRUE;
